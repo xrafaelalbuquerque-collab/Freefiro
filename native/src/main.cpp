@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,7 +86,15 @@ bool read_mem(int pid, uintptr_t addr, void* out, size_t len) {
 bool write_mem(int pid, uintptr_t addr, const void* in, size_t len) {
     if (pid < 0 || addr < 0x10000) return false;
     iovec l{const_cast<void*>(in), len}, r{reinterpret_cast<void*>(addr), len};
-    return process_vm_writev(pid, &l, 1, &r, 1, 0) == static_cast<ssize_t>(len);
+    if (process_vm_writev(pid, &l, 1, &r, 1, 0) == static_cast<ssize_t>(len)) return true;
+
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/mem", pid);
+    int fd = open(p, O_RDWR);
+    if (fd < 0) return false;
+    bool ok = pwrite(fd, in, len, static_cast<off_t>(addr)) == static_cast<ssize_t>(len);
+    close(fd);
+    return ok;
 }
 
 template <class T>
@@ -148,47 +157,49 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
 struct Decoded {
     int off = -1;
     char kind = 0;
+    bool direct_rt0 = false;
 };
 
 Decoded decode_getter(uint64_t rva) {
-    Decoded d;
-    if (g_pid < 0 || g_base == 0) return d;
+    Decoded best, fallback;
+    if (g_pid < 0 || g_base == 0) return best;
     uintptr_t addr = g_base.load() + rva;
-    uint32_t ins[32] = {};
-    if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) return d;
-    for (int i = 0; i < 32; ++i) {
+    uint32_t ins[40] = {};
+    if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) return best;
+
+    for (int i = 0; i < 40; ++i) {
         uint32_t in = ins[i];
         if (in == 0xD65F03C0) break;
         uint32_t op22 = in & 0xFFC00000;
         uint32_t imm12 = (in >> 10) & 0xFFF;
         uint32_t rn = (in >> 5) & 0x1F;
         uint32_t rt = in & 0x1F;
-        if (rn != 0 || rt != 0) continue;
-        if (op22 == 0xB9400000) { d.off = imm12 * 4; d.kind = 'W'; return d; }
-        if (op22 == 0xF9400000) { d.off = imm12 * 8; d.kind = 'X'; return d; }
-        if (op22 == 0xBD400000) { d.off = imm12 * 4; d.kind = 'S'; return d; }
-        if (op22 == 0xFD400000) { d.off = imm12 * 8; d.kind = 'D'; return d; }
-        if (op22 == 0x39400000) { d.off = imm12;     d.kind = 'W'; return d; }
-        if (op22 == 0x79400000) { d.off = imm12 * 2; d.kind = 'W'; return d; }
-    }
-    return d;
-}
+        if (rn != 0) continue;
 
-bool write_hp(int pid, uintptr_t lp, int off, char kind, double vf, int64_t vi) {
-    if (pid < 0 || lp < 0x10000 || off < 0) return false;
-    uintptr_t addr = lp + off;
-    if (kind == 'S') { float f = (float)vf; return write_mem(pid, addr, &f, 4); }
-    if (kind == 'D') { double d = vf; return write_mem(pid, addr, &d, 8); }
-    if (kind == 'W') { int32_t i = (int32_t)vi; return write_mem(pid, addr, &i, 4); }
-    if (kind == 'X') { int64_t x = vi; return write_mem(pid, addr, &x, 8); }
-    return false;
+        Decoded d;
+        if (op22 == 0xB9400000) { d.off = imm12 * 4; d.kind = 'W'; }
+        else if (op22 == 0xF9400000) { d.off = imm12 * 8; d.kind = 'X'; }
+        else if (op22 == 0xBD400000) { d.off = imm12 * 4; d.kind = 'S'; }
+        else if (op22 == 0xFD400000) { d.off = imm12 * 8; d.kind = 'D'; }
+        else if (op22 == 0x39400000) { d.off = imm12; d.kind = 'W'; }
+        else if (op22 == 0x79400000) { d.off = imm12 * 2; d.kind = 'W'; }
+        else continue;
+
+        d.direct_rt0 = (rt == 0);
+        if (d.direct_rt0) {
+            best = d;
+            break;
+        }
+        if (fallback.off < 0) fallback = d;
+    }
+    return best.off >= 0 ? best : fallback;
 }
 
 double read_max_hp(int pid, uintptr_t lp) {
     if (pid < 0 || lp < 0x10000 || g_max_hp_off < 0) return 200.0;
     uintptr_t addr = lp + g_max_hp_off;
-    if (g_max_hp_kind == 'S') { float f = 200.0f; if (read_mem(pid, addr, &f, 4) && f > 1 && f < 10000) return f; }
-    if (g_max_hp_kind == 'D') { double d = 200.0; if (read_mem(pid, addr, &d, 8) && d > 1 && d < 10000) return d; }
+    if (g_max_hp_kind == 'S') { float f = 200.0f; if (read_mem(pid, addr, &f, 4) && std::isfinite(f) && f > 1 && f < 10000) return f; }
+    if (g_max_hp_kind == 'D') { double d = 200.0; if (read_mem(pid, addr, &d, 8) && std::isfinite(d) && d > 1 && d < 10000) return d; }
     if (g_max_hp_kind == 'W') { int32_t i = 200; if (read_mem(pid, addr, &i, 4) && i > 1 && i < 10000) return i; }
     if (g_max_hp_kind == 'X') { int64_t x = 200; if (read_mem(pid, addr, &x, 8) && x > 1 && x < 10000) return x; }
     return 200.0;
@@ -277,13 +288,124 @@ std::string auto_resolve() {
     auto mhp = decode_getter(MethodRva::Player_get_MaxHP);
     g_max_hp_off = mhp.off;
     g_max_hp_kind = mhp.kind;
+    if (mhp.off >= 0) g_off.player_max_hp = static_cast<uint64_t>(mhp.off);
 
     o << "RESOLVE curHP=";
-    if (hp.off >= 0) o << hexv(static_cast<uintptr_t>(hp.off)) << " (" << hp.kind << ")";
+    if (hp.off >= 0) o << hexv(static_cast<uintptr_t>(hp.off)) << " (" << hp.kind << (hp.direct_rt0 ? ",rt0" : ",rt?") << ")";
     else o << "UNKNOWN";
     o << " maxHP=";
-    if (mhp.off >= 0) o << hexv(static_cast<uintptr_t>(mhp.off)) << " (" << mhp.kind << ")";
+    if (mhp.off >= 0) o << hexv(static_cast<uintptr_t>(mhp.off)) << " (" << mhp.kind << (mhp.direct_rt0 ? ",rt0" : ",rt?") << ")";
     else o << "UNKNOWN";
+    return o.str();
+}
+
+bool read_vec3(uintptr_t addr, float out[3]) {
+    if (!read_mem(g_pid.load(), addr, out, 12)) return false;
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+
+bool get_transform_pos(uintptr_t tf, float out[3]) {
+    if (!plausible_ptr(tf)) return false;
+    if (!read_vec3(tf + static_cast<uintptr_t>(g_off.transform_pos_offset), out)) return false;
+    float m = std::fabs(out[0]) + std::fabs(out[1]) + std::fabs(out[2]);
+    return m > 0.001f && m < 1e8f;
+}
+
+bool get_cam_pos(uintptr_t lp, float out[3]) {
+    uintptr_t cam_tf = 0;
+    if (!rd(lp + g_off.player_main_camera_transform, cam_tf) || !plausible_ptr(cam_tf)) return false;
+    return get_transform_pos(cam_tf, out);
+}
+
+bool get_player_pos(uintptr_t player, float out[3]) {
+    uintptr_t tf = 0;
+    if (!rd(player + g_off.entity_cached_transform, tf) || !plausible_ptr(tf)) return false;
+    return get_transform_pos(tf, out);
+}
+
+bool quat_plausible(uintptr_t lp, float q[4]) {
+    if (!read_mem(g_pid.load(), lp + g_off.player_aim_quat, q, 16)) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(q[i]) || std::fabs(q[i]) > 1.05f) return false;
+    }
+    float n = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+    return n > 0.85f && n < 1.15f;
+}
+
+std::string aim_test() {
+    uintptr_t lp = g_local_player.load();
+    if (!lp) return "ERR sem_local (selecione o jogador na CONFIG)";
+    float cam[3];
+    if (!get_cam_pos(lp, cam)) return "ERR camera_pos (offset candidato 0x460/0x38 nao validou)";
+
+    float best_yaw = 0, best_pitch = 0, best_dist = 1e9f;
+    std::string best_nick;
+    std::lock_guard<std::mutex> lk(g_players_mu);
+    for (auto& p : g_players) {
+        if (p.addr == lp) continue;
+        float tgt[3];
+        if (!get_player_pos(p.addr, tgt)) continue;
+        float dx = tgt[0] - cam[0];
+        float dz = tgt[2] - cam[2];
+        float horiz = sqrtf(dx * dx + dz * dz);
+        if (horiz < 0.5f || horiz > 500.f) continue;
+        if (horiz < best_dist) {
+            float dy = (tgt[1] + 1.35f) - cam[1]; // candidato: altura peito/cabeca
+            best_yaw = atan2f(dx, dz);
+            best_pitch = -atan2f(dy, horiz);
+            best_dist = horiz;
+            best_nick = p.nick;
+        }
+    }
+    if (best_nick.empty()) return "ERR nenhum_alvo_com_posicao (transform 0x58/0x38 nao validou)";
+
+    std::ostringstream o;
+    o << "AIMTEST alvo=\"" << best_nick << "\" dist=" << best_dist
+      << " yaw=" << best_yaw << " pitch=" << best_pitch;
+
+    float curq[4];
+    if (g_off.player_aim_quat == UNKNOWN) {
+        o << " write=SKIP (aim_quat UNKNOWN)";
+        return o.str();
+    }
+    if (!quat_plausible(lp, curq)) {
+        o << " write=SKIP (quat candidato 0x" << std::hex << g_off.player_aim_quat << " nao parece quaternion)";
+        return o.str();
+    }
+
+    float cy = cosf(best_yaw * 0.5f), sy = sinf(best_yaw * 0.5f);
+    float cp = cosf(best_pitch * 0.5f), sp = sinf(best_pitch * 0.5f);
+    float q[4] = { cy * sp, sy * cp, -sy * sp, cy * cp };
+    bool ok = write_mem(g_pid.load(), lp + g_off.player_aim_quat, q, 16);
+    o << " write=" << (ok ? "OK" : "ERR_falha_escrita");
+    return o.str();
+}
+
+std::string esp_test() {
+    uintptr_t lp = g_local_player.load();
+    if (!lp) return "ERR sem_local";
+    float cam[3];
+    if (!get_cam_pos(lp, cam)) return "ERR camera_pos";
+
+    std::ostringstream o;
+    std::vector<std::string> pts;
+    std::lock_guard<std::mutex> lk(g_players_mu);
+    for (auto& p : g_players) {
+        if (p.addr == lp) continue;
+        float tgt[3];
+        if (!get_player_pos(p.addr, tgt)) continue;
+        float dx = tgt[0] - cam[0];
+        float dz = tgt[2] - cam[2];
+        float dist = sqrtf(dx * dx + dz * dz);
+        if (dist > 150.f) continue;
+        std::ostringstream s;
+        s << dx << " " << dz << " " << dist;
+        pts.push_back(s.str());
+        if (pts.size() >= 15) break;
+    }
+    if (pts.empty()) return "ERR nenhum_alvo_com_posicao";
+    o << "ESP " << pts.size();
+    for (auto& s : pts) o << " " << s;
     return o.str();
 }
 
@@ -356,6 +478,8 @@ std::string handle(const std::string& line) {
     if (cmd == "STATUS") return status();
     if (cmd == "PROBE") return probe();
     if (cmd == "RESOLVE") return auto_resolve();
+    if (cmd == "AIMTEST") return aim_test();
+    if (cmd == "ESP") return esp_test();
     if (cmd == "SNAP") return "LOCKED snap";
 
     if (cmd == "LOCAL") {
@@ -387,7 +511,14 @@ std::string handle(const std::string& line) {
         if (g_cur_hp_kind != 'W' && g_cur_hp_kind != 'S' && g_cur_hp_kind != 'D')
             return "ERR tipo_hp_nao_suportado";
         double m = read_max_hp(g_pid.load(), lp);
-        bool ok = write_hp(g_pid.load(), lp, g_cur_hp_off, g_cur_hp_kind, m, static_cast<int64_t>(m));
+        bool ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &m, 8);
+        if (!ok && g_cur_hp_kind == 'S') {
+            float f = static_cast<float>(m);
+            ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &f, 4);
+        } else if (!ok && g_cur_hp_kind == 'W') {
+            int32_t i = static_cast<int32_t>(m);
+            ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &i, 4);
+        }
         return ok ? "OK heal" : "ERR falha_escrita";
     }
 
