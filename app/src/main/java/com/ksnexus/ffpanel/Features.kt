@@ -35,6 +35,8 @@ object Features {
         Feature("rank", "ESP Rank", "ESP"),
         Feature("distance", "Distance Player", "ESP"),
         Feature("skeleton", "Skeleton", "ESP"),
+        Feature("god_mode", "God Mode (Vida Infinita)", "EXPLOITS"),
+        Feature("max_hp", "Max HP", "EXPLOITS"),
         Feature("auto_revive", "Auto Revive", "EXPLOITS"),
         Feature("soco_longe", "Soco Longe", "EXPLOITS"),
         Feature("insta_reload", "Insta Reload", "EXPLOITS"),
