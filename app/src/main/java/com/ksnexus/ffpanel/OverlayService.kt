@@ -55,7 +55,7 @@ class RadarView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, r, bg)
         canvas.drawCircle(cx, cy, r, border)
         canvas.drawCircle(cx, cy, 5f, selfDot)
-        val scale = r / 60f // raio de 60 metros no radar
+        val scale = r / 60f
         for ((dx, dz, _) in points) {
             val px = cx + dx * scale
             val py = cy - dz * scale
@@ -525,4 +525,5 @@ class OverlayService : Service() {
             content.addView(Button(this).apply {
                 text = "APLICAR SKIN"
                 textSize = 10f
-                setOnClickListener { client.send("S
+                setOnClickListener { client.send("SKIN ${input.text}") }
+        
