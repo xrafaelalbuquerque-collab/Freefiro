@@ -3,22 +3,24 @@
 
 constexpr uint64_t UNKNOWN = ~uint64_t{0};
 
-// Fonte: dump.cs do usuário (build 1.135.1), classes COW.* e BaseGame.
-// Field offsets são a partir do ponteiro do objeto.
-// RVAs de métodos ficam separadas em MethodRva; NÃO são field offsets.
+// Fonte: dump.cs do usuário (build 1.135.1), classes COW.*, BaseGame e métodos acima.
 struct Offsets {
-    // COW.GamePlay.Player — confirmado
+    // COW.GamePlay.Player — campos confirmados
     uint64_t player_main_camera_transform = 0x460;
     uint64_t player_team_mode_id          = 0x4ac;
     uint64_t player_original_nick_name    = 0x510;
     uint64_t player_follow_camera         = 0x710;
     uint64_t player_avatar_manager        = 0x7f0;
 
-    // COW.MatchGame — confirmado
+    // COW.MatchGame — confirmados
     uint64_t match_m_match                = 0x90;
     uint64_t match_m_replication_entities = 0xc8;
     uint64_t match_m_gridata_pool         = 0xd8;
     uint64_t match_m_camera_controller    = 0xe0;
+
+    // COW.GamePlay.AttackableEntity — campos declarados (significado NÃO confirmado)
+    uint64_t attackable_unknown_7c        = 0x7c;
+    uint64_t attackable_unknown_80        = 0x80;
 
     // Estáticos (não resolvidos pelo helper externo ainda)
     uint64_t facade_current_game          = 0x0;
@@ -29,19 +31,31 @@ struct Offsets {
     uint64_t string_length = 0x10;
     uint64_t string_chars  = 0x14;
 
-    // AINDA DESCONHECIDOS
-    uint64_t player_position          = UNKNOWN;
-    uint64_t player_health            = UNKNOWN;
-    uint64_t transform_local_position = UNKNOWN;
+    // Preenchidos por RESOLVE em runtime; UNKNOWN até medir
+    uint64_t player_cur_hp       = UNKNOWN;
+    uint64_t player_max_hp       = UNKNOWN;
+    uint64_t transform_pos_field = UNKNOWN;
 };
 
 inline Offsets g_off;
 
 namespace MethodRva {
+    // COW.GameFacade / COW.MatchGame / Camera
     constexpr uint64_t GameFacade_CurrentLocalPlayer            = 0x73f4e90;
     constexpr uint64_t GameFacade_CurrentLocalPlayerWithPending = 0x73f620c;
     constexpr uint64_t GameFacade_GetLocalPlayerOrObServer      = 0x73f2a8c;
     constexpr uint64_t CameraUtility_GetMainCamera              = 0x8491b9c;
+
+    // COW.GamePlay.Player — getters/setters/dano
+    constexpr uint64_t Player_get_CurHP                         = 0x7288dd0;
+    constexpr uint64_t Player_set_CurHP                         = 0x7240dfc;
+    constexpr uint64_t Player_get_MaxHP                         = 0x71fd5a8;
+    constexpr uint64_t Player_set_MaxHP                         = 0x7369e58;
+    constexpr uint64_t Player_get_OriginalMaxHP                 = 0x7207f34;
+    constexpr uint64_t Player_TakeDamage_override               = 0x72874b8;
+    constexpr uint64_t Player_TakeDamage_virtual                = 0x7287604;
+    constexpr uint64_t AttackableEntity_TakeDamage              = 0x7495350;
+
     constexpr uint64_t Player_get_RootTransform                 = 0x7203fec;
     constexpr uint64_t Player_RootTF                            = 0x721cf34;
     constexpr uint64_t Player_get_HeadBoneTransform             = 0x7222278;
@@ -52,4 +66,15 @@ namespace MethodRva {
     constexpr uint64_t Player_get_NickName                      = 0x7219684;
     constexpr uint64_t Player_get_TeamIndex                     = 0x7219530;
     constexpr uint64_t Player_get_PlayerID                      = 0x71e729c;
+
+    // UnityEngine.Transform
+    constexpr uint64_t Transform_get_position                   = 0x9f254dc;
+    constexpr uint64_t Transform_get_localPosition              = 0x9f24628;
+    constexpr uint64_t Transform_get_localRotation              = 0x9f257d8;
+
+    // UnityEngine.Camera
+    constexpr uint64_t Camera_get_fieldOfView                   = 0x9ed3dd0;
+    constexpr uint64_t Camera_get_worldToCameraMatrix           = 0x9ed4db0;
+    constexpr uint64_t Camera_get_projectionMatrix              = 0x9ed4ee8;
+    constexpr uint64_t Camera_get_main                          = 0x9ed5708;
 }
