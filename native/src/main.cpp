@@ -333,6 +333,7 @@ std::string handle(const std::string& line) {
     if (cmd == "STATUS") return status();
     if (cmd == "PROBE") return probe();
     if (cmd == "RESOLVE") return auto_resolve();
+    if (cmd == "SNAP") return "LOCKED snap";
 
     if (cmd == "LOCAL") {
         std::string a;
@@ -369,13 +370,6 @@ std::string handle(const std::string& line) {
         std::string id;
         int v = 0;
         in >> id >> v;
-        if (id == "god_mode" || id == "max_hp") {
-            uintptr_t lp = g_local_player.load();
-            if (!lp || g_cur_hp_off < 0) return "LOCKED " + id;
-            std::lock_guard<std::mutex> lk(g_feat_mu);
-            g_features[id] = v != 0;
-            return "OK " + id;
-        }
         static const std::set<std::string> config = {
             "stream_mode", "save_config", "frame_rate", "match_counter", "keybind"
         };
@@ -410,28 +404,10 @@ void serve_client(int fd) {
     fclose(in);
 }
 
-void feature_loop() {
-    for (;;) {
-        int pid = g_pid.load();
-        uintptr_t lp = g_local_player.load();
-        bool god = false;
-        {
-            std::lock_guard<std::mutex> lk(g_feat_mu);
-            auto it = g_features.find("god_mode");
-            if (it != g_features.end()) god = it->second;
-        }
-        if (pid > 0 && lp && g_cur_hp_off >= 0 && god) {
-            double m = read_max_hp(pid, lp);
-            write_hp(pid, lp, g_cur_hp_off, g_cur_hp_kind, m, (int64_t)m);
-        }
-        usleep(150000);
-    }
-}
 
 } // namespace
 
 int main() {
-    std::thread(feature_loop).detach();
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return 1;
     int yes = 1;
