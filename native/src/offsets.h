@@ -12,6 +12,19 @@ struct Offsets {
     uint64_t player_follow_camera         = 0x710;
     uint64_t player_avatar_manager        = 0x7f0;
 
+   // --- posição / transform (fonte: FFOffsets.h v1.135.2, estrutura igual) ---
+   constexpr uint64_t OFF_ENTITY_TRANSFORM = 0x58;      // Entity.m_CachedTransform
+   constexpr uint64_t OFF_XFORM_MATRIX    = 0x38;       // Transform nativo: posição em mundo
+   constexpr uint64_t OFF_PLAYER_CAMERA_TRANSFORM = 0x460;
+   constexpr uint64_t OFF_PLAYER_AIM_QUAT = 0x1C94;     // Quaternion de mira
+   constexpr uint64_t OFF_PLAYER_ROTATE_DIR = 0x24EC;   // Vector3 direção de rotação
+
+   // --- câmera ---
+   constexpr uint64_t OFF_MATCH_CAMERA_MANAGER = 0xE0;
+   constexpr uint64_t OFF_CAMMGR_CAMERA        = 0x20;
+   constexpr uint64_t OFF_CCB_CAMERA_TRANSFORM = 0x40;
+
+
     // COW.MatchGame — confirmados
     uint64_t match_m_match                = 0x90;
     uint64_t match_m_replication_entities = 0xc8;
@@ -45,6 +58,18 @@ namespace MethodRva {
     constexpr uint64_t GameFacade_CurrentLocalPlayerWithPending = 0x73f620c;
     constexpr uint64_t GameFacade_GetLocalPlayerOrObServer      = 0x73f2a8c;
     constexpr uint64_t CameraUtility_GetMainCamera              = 0x8491b9c;
+
+    // --- posição / transform (fonte: FFOffsets.h v1.135.2, estrutura igual) ---
+    constexpr uint64_t OFF_ENTITY_TRANSFORM = 0x58;      // Entity.m_CachedTransform
+    constexpr uint64_t OFF_XFORM_MATRIX    = 0x38;       // Transform nativo: posição em mundo
+    constexpr uint64_t OFF_PLAYER_CAMERA_TRANSFORM = 0x460;
+    constexpr uint64_t OFF_PLAYER_AIM_QUAT = 0x1C94;     // Quaternion de mira
+    constexpr uint64_t OFF_PLAYER_ROTATE_DIR = 0x24EC;   // Vector3 direção de rotação
+
+    // --- câmera ---
+    constexpr uint64_t OFF_MATCH_CAMERA_MANAGER = 0xE0;
+    constexpr uint64_t OFF_CAMMGR_CAMERA        = 0x20;
+    constexpr uint64_t OFF_CCB_CAMERA_TRANSFORM = 0x40;
 
     // COW.GamePlay.Player — getters/setters/dano
     constexpr uint64_t Player_get_CurHP                         = 0x7288dd0;
