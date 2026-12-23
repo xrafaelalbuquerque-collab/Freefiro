@@ -34,6 +34,7 @@ class OverlayService : Service() {
     private var tab = "AIM"
     private val state = mutableMapOf<String, Boolean>()
     private val values = mutableMapOf<String, Float>()
+    private val logLines = mutableListOf<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -41,7 +42,8 @@ class OverlayService : Service() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         client = HelperClient()
-        client.onLine = { line -> ui.post { status.text = line } }
+        client.onLine = { line -> appendStatus(line) }
+        client.onConnected = { client.send("ATTACH") }
         client.connect()
         buildPanel()
         startForeground(1, buildNotification())
@@ -54,6 +56,14 @@ class OverlayService : Service() {
             setColor(color)
             cornerRadius = dp(radius).toFloat()
         }
+
+    private fun appendStatus(line: String) {
+        ui.post {
+            logLines.add(line)
+            while (logLines.size > 6) logLines.removeAt(0)
+            status.text = logLines.joinToString("\n")
+        }
+    }
 
     private fun buildPanel() {
         panel = LinearLayout(this).apply {
@@ -100,13 +110,13 @@ class OverlayService : Service() {
         status = TextView(this).apply {
             text = "conectando..."
             setTextColor(0xFF8FA3BF.toInt())
-            textSize = 10f
+            textSize = 9f
             setPadding(0, dp(4), 0, dp(4))
         }
         panel.addView(status)
 
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(340), dp(380))
+            layoutParams = LinearLayout.LayoutParams(dp(340), dp(360))
         }
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(content)
@@ -153,33 +163,53 @@ class OverlayService : Service() {
     }
 
     private fun renderContent() {
-    content.removeAllViews()
+        content.removeAllViews()
 
-    if (tab == "CONFIG") {
-        content.addView(Button(this).apply {
-            text = "Resolver offsets (RESOLVE ALL)"
-            setOnClickListener { client.send("RESOLVE ALL") }
-        })
-    }
-
-    if (tab == "SKINS") {
-        content.addView(TextView(this).apply {
-            text = "ID do avatar (skin)"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-        })
-        val input = EditText(this).apply {
-            hint = "ex.: 123456"
-            setTextColor(Color.WHITE)
-            setHintTextColor(0xFF6B7A90.toInt())
+        if (tab == "CONFIG") {
+            content.addView(Button(this).apply {
+                text = "PROBE jogadores"
+                setOnClickListener { client.send("PROBE") }
+            })
+            content.addView(Button(this).apply {
+                text = "RESCAN players"
+                setOnClickListener { client.send("RESCAN") }
+            })
+            content.addView(Button(this).apply {
+                text = "RESOLVE curhp"
+                setOnClickListener { client.send("RESOLVE curhp") }
+            })
+            content.addView(Button(this).apply {
+                text = "RESOLVE maxhp"
+                setOnClickListener { client.send("RESOLVE maxhp") }
+            })
+            content.addView(Button(this).apply {
+                text = "RESOLVE pos"
+                setOnClickListener { client.send("RESOLVE pos") }
+            })
+            content.addView(Button(this).apply {
+                text = "RESOLVE cam"
+                setOnClickListener { client.send("RESOLVE cam") }
+            })
         }
-        content.addView(input)
-        content.addView(Button(this).apply {
-            text = "Aplicar"
-            setOnClickListener { client.send("SKIN ${input.text}") }
-        })
-        return
-    }
+
+        if (tab == "SKINS") {
+            content.addView(TextView(this).apply {
+                text = "ID do avatar (skin)"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+            })
+            val input = EditText(this).apply {
+                hint = "ex.: 123456"
+                setTextColor(Color.WHITE)
+                setHintTextColor(0xFF6B7A90.toInt())
+            }
+            content.addView(input)
+            content.addView(Button(this).apply {
+                text = "Aplicar"
+                setOnClickListener { client.send("SKIN ${input.text}") }
+            })
+            return
+        }
 
         Features.all.filter { it.tab == tab }.forEach { f ->
             when (f.kind) {
