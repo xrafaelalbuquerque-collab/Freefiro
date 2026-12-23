@@ -126,6 +126,68 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
     return true;
 }
 
+// Decodifica instruções ARM64 simples (LDR/STR unsigned immediate) e procura RET.
+std::string resolve_rva(const char* name, uint64_t rva) {
+    if (g_pid < 0 || g_base == 0) return "ERR sem_attach";
+    uintptr_t addr = g_base.load() + rva;
+    uint32_t ins[8] = {};
+    if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) {
+        std::ostringstream o;
+        o << name << " rva=" << hexv(rva) << " ERR leitura";
+        return o.str();
+    }
+    std::ostringstream o;
+    o << name << " rva=" << hexv(rva) << " addr=" << hexv(addr) << " :";
+    for (int i = 0; i < 8; ++i) {
+        char w[16];
+        snprintf(w, sizeof(w), " %08x", ins[i]);
+        o << w;
+        uint32_t in = ins[i];
+        uint32_t op22 = in & 0xFFC00000;
+        uint32_t imm12 = (in >> 10) & 0xFFF;
+        uint32_t rt = in & 0x1F;
+        uint32_t rn = (in >> 5) & 0x1F;
+        int64_t off = 0;
+        const char* kind = nullptr;
+        if (op22 == 0xB9400000) { kind = "LDR_W"; off = imm12 * 4; }
+        else if (op22 == 0xF9400000) { kind = "LDR_X"; off = imm12 * 8; }
+        else if (op22 == 0xBD400000) { kind = "LDR_S"; off = imm12 * 4; }
+        else if (op22 == 0xFD400000) { kind = "LDR_D"; off = imm12 * 8; }
+        else if (op22 == 0xB9000000) { kind = "STR_W"; off = imm12 * 4; }
+        else if (op22 == 0xF9000000) { kind = "STR_X"; off = imm12 * 8; }
+        else if (op22 == 0xBD000000) { kind = "STR_S"; off = imm12 * 4; }
+        else if (op22 == 0xFD000000) { kind = "STR_D"; off = imm12 * 8; }
+        else if (op22 == 0x39400000) { kind = "LDRB"; off = imm12; }
+        else if (op22 == 0x79400000) { kind = "LDRH"; off = imm12 * 2; }
+        else if (op22 == 0x39000000) { kind = "STRB"; off = imm12; }
+        else if (op22 == 0x79000000) { kind = "STRH"; off = imm12 * 2; }
+        if (kind) {
+            o << " <" << kind << " [" << rn << ",#" << hexv((uintptr_t)off)
+              << "] Rt=" << rt << ">";
+        }
+        if (in == 0xD65F03C0) {
+            o << " <RET>";
+            break;
+        }
+    }
+    return o.str();
+}
+
+std::string resolve_all() {
+    std::ostringstream o;
+    o << resolve_rva("get_CurHP", MethodRva::Player_get_CurHP) << "\n";
+    o << resolve_rva("get_MaxHP", MethodRva::Player_get_MaxHP) << "\n";
+    o << resolve_rva("get_TeamIndex", MethodRva::Player_get_TeamIndex) << "\n";
+    o << resolve_rva("get_NickName", MethodRva::Player_get_NickName) << "\n";
+    o << resolve_rva("RootTF", MethodRva::Player_RootTF) << "\n";
+    o << resolve_rva("get_RootTransform", MethodRva::Player_get_RootTransform) << "\n";
+    o << resolve_rva("TF_get_position", MethodRva::Transform_get_position) << "\n";
+    o << resolve_rva("TF_get_localPosition", MethodRva::Transform_get_localPosition) << "\n";
+    o << resolve_rva("Cam_get_main", MethodRva::Camera_get_main) << "\n";
+    o << resolve_rva("Cam_get_worldToCam", MethodRva::Camera_get_worldToCameraMatrix);
+    return o.str();
+}
+
 void scan_players() {
     int pid = g_pid.load();
     if (pid < 0) return;
@@ -223,8 +285,8 @@ std::string status() {
     std::ostringstream o;
     o << "STATUS pid=" << pid << " base=" << hexv(g_base) << " size=" << hexv(g_size)
       << " players=" << cnt
-      << " posicao=" << (g_off.player_position == UNKNOWN ? "DESCONHECIDA" : "ok")
-      << " vida=" << (g_off.player_health == UNKNOWN ? "DESCONHECIDA" : "ok");
+      << " cur_hp=" << (g_off.player_cur_hp == UNKNOWN ? "UNKNOWN" : hexv(g_off.player_cur_hp))
+      << " pos=" << (g_off.transform_pos_field == UNKNOWN ? "UNKNOWN" : hexv(g_off.transform_pos_field));
     return o.str();
 }
 
@@ -265,7 +327,7 @@ bool locked(const std::string& id) {
         "stream_mode", "save_config", "frame_rate", "match_counter", "keybind"
     };
     if (config.count(id)) return false;
-    return g_off.player_position == UNKNOWN || g_off.player_health == UNKNOWN;
+    return g_off.player_cur_hp == UNKNOWN || g_off.transform_pos_field == UNKNOWN;
 }
 
 std::string handle(const std::string& line) {
@@ -280,6 +342,17 @@ std::string handle(const std::string& line) {
     }
     if (cmd == "STATUS") return status();
     if (cmd == "PROBE") return probe();
+    if (cmd == "RESOLVE") {
+        std::string what;
+        in >> what;
+        if (what.empty() || what == "ALL") return resolve_all();
+        if (what == "curhp") return resolve_rva("get_CurHP", MethodRva::Player_get_CurHP);
+        if (what == "maxhp") return resolve_rva("get_MaxHP", MethodRva::Player_get_MaxHP);
+        if (what == "pos") return resolve_rva("TF_get_position", MethodRva::Transform_get_position);
+        if (what == "localpos") return resolve_rva("TF_get_localPosition", MethodRva::Transform_get_localPosition);
+        if (what == "cam") return resolve_rva("Cam_get_main", MethodRva::Camera_get_main);
+        return "ERR uso: RESOLVE ALL|curhp|maxhp|pos|localpos|cam";
+    }
     if (cmd == "DUMP") {
         std::string a;
         int off = 0, len = 0;
