@@ -13,22 +13,35 @@ class HelperClient {
     private var writer: BufferedWriter? = null
     private val ui = Handler(Looper.getMainLooper())
     var onLine: ((String) -> Unit)? = null
+    var onConnected: (() -> Unit)? = null
 
     fun connect() {
         Thread {
-            try {
-                val s = Socket("127.0.0.1", 27015)
-                socket = s
-                writer = BufferedWriter(OutputStreamWriter(s.getOutputStream()))
-                BufferedReader(InputStreamReader(s.getInputStream())).forEachLine { line ->
-                    ui.post { onLine?.invoke(line) }
+            for (attempt in 0 until 40) {
+                try {
+                    val s = Socket("127.0.0.1", 27015)
+                    socket = s
+                    writer = BufferedWriter(OutputStreamWriter(s.getOutputStream()))
+                    ui.post {
+                        onConnected?.invoke()
+                        onLine?.invoke("conectado ao helper")
+                    }
+                    BufferedReader(InputStreamReader(s.getInputStream())).forEachLine { line ->
+                        ui.post { onLine?.invoke(line) }
+                    }
+                    return@Thread
+                } catch (_: Exception) {
+                    try {
+                        Thread.sleep(500)
+                    } catch (_: InterruptedException) {
+                    }
                 }
-            } catch (e: Exception) {
-                ui.post { onLine?.invoke("helper offline: ${e.message}") }
             }
+            ui.post { onLine?.invoke("helper offline: porta 27015 nao respondeu") }
         }.start()
     }
 
+    @Synchronized
     fun send(cmd: String) {
         Thread {
             try {
