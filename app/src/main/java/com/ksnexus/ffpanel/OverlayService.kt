@@ -7,17 +7,19 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.TypedValue
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -28,6 +30,7 @@ class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
     private var ball: TextView? = null
+    private lateinit var scrollView: ScrollView
     private lateinit var content: LinearLayout
     private lateinit var footer: TextView
     private lateinit var logView: TextView
@@ -38,7 +41,7 @@ class OverlayService : Service() {
     private val state = mutableMapOf<String, Boolean>()
     private val values = mutableMapOf<String, Float>()
     private val logs = mutableListOf<String>()
-    private val players = mutableListOf<Pair<String, String>>() // addr to label
+    private val players = mutableListOf<Pair<String, String>>() // addr to nome
     private var selectedLocal = ""
 
     private val C_BG = 0xF20B0E14.toInt()
@@ -60,9 +63,13 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         client = HelperClient()
         client.onLine = { line -> onHelperLine(line) }
-        client.onConnected = { client.send("ATTACH") }
+        client.onConnected = {
+            client.send("ATTACH")
+            resendState()
+        }
         client.connect()
-        showPanel(24, 80)
+        val dm = resources.displayMetrics
+        showPanel(dp(12), dp(16))
         startForeground(1, buildNotification())
     }
 
@@ -77,28 +84,47 @@ class OverlayService : Service() {
 
     private fun onHelperLine(line: String) {
         ui.post {
-            logs.add(line)
-            while (logs.size > 30) logs.removeAt(0)
-            if (::footer.isInitialized) {
-                footer.text = line.take(80)
-                footer.setTextColor(if (line.startsWith("ERR") || line.startsWith("LOCKED")) C_ERR else C_OK)
-            }
-            if (::logView.isInitialized) {
-                logView.text = logs.joinToString("\n")
-            }
-            if (line.startsWith("PROBE ")) parsePlayers(line)
-            if (line.startsWith("OK local=")) {
-                selectedLocal = line.substringAfter("local=").substringBefore(" ").trim()
-                if (tab == "CONFIG") renderContent()
+            when {
+                line.startsWith("LOCKED") -> {
+                    if (::footer.isInitialized) {
+                        footer.text = "Ainda não ativo nesta build: ${line.removePrefix("LOCKED ")}"
+                        footer.setTextColor(C_MUTED)
+                    }
+                }
+                line.startsWith("PROBE ") -> {
+                    parsePlayers(line)
+                    appendLog("Scan: ${players.size} jogador(es)")
+                }
+                line.startsWith("RESOLVE ") -> {
+                    appendLog(line)
+                    if (::footer.isInitialized) {
+                        footer.text = line.take(90)
+                        footer.setTextColor(C_OK)
+                    }
+                }
+                line.startsWith("OK ") || line.startsWith("ERR ") -> {
+                    appendLog(line)
+                    if (::footer.isInitialized) {
+                        footer.text = line.take(90)
+                        footer.setTextColor(if (line.startsWith("ERR")) C_ERR else C_OK)
+                    }
+                }
+                else -> {}
             }
         }
     }
 
+    private fun appendLog(line: String) {
+        logs.add(line)
+        while (logs.size > 20) logs.removeAt(0)
+        if (::logView.isInitialized) logView.text = logs.takeLast(6).joinToString("\n")
+    }
+
     private fun parsePlayers(line: String) {
-        val re = Regex("\\[(\\d+)\\]=(0x[0-9a-fA-F]+) team=(\\d+) nome=\"([^\"]*)\"")
+        val re = Regex("\\[(\\d+)\\]=(0x[0-9a-fA-F]+) nome=\"([^\"]*)\"")
         players.clear()
         re.findAll(line).forEach { m ->
-            players.add(m.groupValues[2] to "${m.groupValues[4]}  (time ${m.groupValues[3]})")
+            players.add(m.groupValues[2] to m.groupValues[3])
         }
         if (tab == "CONFIG") renderContent()
     }
@@ -114,14 +140,19 @@ class OverlayService : Service() {
         ball = null
         panel?.let { runCatching { wm.removeView(it) } }
 
+        val dm = resources.displayMetrics
+        val screenW = (dm.widthPixels / dm.density).toInt()
+        val screenH = (dm.heightPixels / dm.density).toInt()
+        val panelW = minOf(330, (screenW * 0.62f).toInt()).coerceAtLeast(260)
+        val contentH = minOf(230, (screenH * 0.48f).toInt()).coerceAtLeast(130)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = round(C_BG, 16, C_BORDER, 1)
-            setPadding(dp(14), dp(12), dp(14), dp(10))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         panel = root
 
-        // Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -133,26 +164,26 @@ class OverlayService : Service() {
         titleBox.addView(TextView(this).apply {
             text = "NX SERVICES"
             setTextColor(C_ACCENT)
-            textSize = 16f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
         })
         titleBox.addView(TextView(this).apply {
             text = "FREE FIRE · PAINEL EXTERNO"
             setTextColor(C_MUTED)
-            textSize = 9f
+            textSize = 8f
         })
         val minBtn = TextView(this).apply {
             text = "—"
             setTextColor(C_TEXT)
-            textSize = 20f
-            setPadding(dp(10), 0, dp(10), 0)
+            textSize = 18f
+            setPadding(dp(8), 0, dp(8), 0)
             setOnClickListener { collapseToBall() }
         }
         val closeBtn = TextView(this).apply {
             text = "✕"
             setTextColor(C_MUTED)
-            textSize = 16f
-            setPadding(dp(8), 0, 0, 0)
+            textSize = 14f
+            setPadding(dp(6), 0, 0, 0)
             setOnClickListener { stopSelf() }
         }
         header.addView(titleBox)
@@ -160,63 +191,57 @@ class OverlayService : Service() {
         header.addView(closeBtn)
         root.addView(header)
 
-        // Tabs
         val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
         }
         Features.tabs.forEach { name ->
             val selected = name == tab
             val pill = TextView(this).apply {
                 text = name
-                textSize = 10f
+                textSize = 9f
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(7), dp(4), dp(7))
+                setPadding(dp(2), dp(5), dp(2), dp(5))
                 setTextColor(if (selected) Color.BLACK else C_TEXT)
-                background = round(if (selected) C_ACCENT else C_CARD, 8, C_BORDER, if (selected) 0 else 1)
+                background = round(if (selected) C_ACCENT else C_CARD, 7, C_BORDER, if (selected) 0 else 1)
                 setOnClickListener { tab = name; renderContent() }
             }
             tabRow.addView(pill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(4)
+                marginEnd = dp(3)
             })
         }
         root.addView(tabRow)
 
-        // Content scroll
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(340), dp(340))
+        scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(contentH)
+            )
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
         }
-        content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        scroll.addView(content)
-        root.addView(scroll)
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scrollView.addView(content)
+        root.addView(scrollView)
 
-        // Footer
         footer = TextView(this).apply {
             text = "conectando ao helper..."
             setTextColor(C_MUTED)
-            textSize = 9f
+            textSize = 8f
             maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(6), 0, 0)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
         }
         root.addView(footer)
 
         renderContent()
 
-        if (tab == "AIM") {
-    content.addView(Button(this).apply {
-        text = "PUXAR PRA CABEÇA (SNAP)"
-        setOnClickListener { client.send("SNAP") }
-    })
-        }
-        
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else WindowManager.LayoutParams.TYPE_PHONE
 
-        lpPanel = baseLp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type).apply {
+        lpPanel = baseLp(dp(panelW), WindowManager.LayoutParams.WRAP_CONTENT, type).apply {
             gravity = Gravity.TOP or Gravity.START
             this.x = x
             this.y = y
@@ -246,23 +271,23 @@ class OverlayService : Service() {
 
     private fun collapseToBall() {
         val lp = lpPanel
-        val x = lp?.x ?: dp(16)
-        val y = lp?.y ?: dp(120)
+        val x = lp?.x ?: dp(12)
+        val y = lp?.y ?: dp(80)
         panel?.let { runCatching { wm.removeView(it) } }
         panel = null
 
         val b = TextView(this).apply {
             text = "NX"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 12f
             gravity = Gravity.CENTER
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = round(0xEE0B0E14.toInt(), 28, C_ACCENT, 2)
+            setTypeface(typeface, Typeface.BOLD)
+            background = round(0xEE0B0E14.toInt(), 24, C_ACCENT, 2)
         }
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else WindowManager.LayoutParams.TYPE_PHONE
-        lpBall = baseLp(dp(54), dp(54), type).apply {
+        lpBall = baseLp(dp(48), dp(48), type).apply {
             gravity = Gravity.TOP or Gravity.START
             this.x = x; this.y = y
         }
@@ -278,7 +303,7 @@ class OverlayService : Service() {
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = e.rawX - touchX; val dy = e.rawY - touchY
-                        if (kotlin.math.abs(dx) > dp(6) || kotlin.math.abs(dy) > dp(6)) moved = true
+                        if (kotlin.math.abs(dx) > dp(5) || kotlin.math.abs(dy) > dp(5)) moved = true
                         blp.x = startX + dx.toInt(); blp.y = startY + dy.toInt()
                         wm.updateViewLayout(b, blp)
                         return true
@@ -303,13 +328,13 @@ class OverlayService : Service() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = round(C_CARD, 10, C_BORDER, 1)
-            setPadding(dp(12), dp(8), dp(8), dp(8))
+            background = round(C_CARD, 9, C_BORDER, 1)
+            setPadding(dp(10), dp(5), dp(6), dp(5))
         }
         val tv = TextView(this).apply {
             text = title
             setTextColor(C_TEXT)
-            textSize = 12f
+            textSize = 11f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         row.addView(tv)
@@ -317,17 +342,22 @@ class OverlayService : Service() {
         parent.addView(row, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(6) })
+        ).apply { bottomMargin = dp(4) })
+    }
+
+    private fun resendState() {
+        state.filter { it.value }.forEach { (k, v) -> client.send("SET $k ${if (v) 1 else 0}") }
+        values.forEach { (k, v) -> client.send("SETF $k $v") }
     }
 
     private fun renderContent() {
         if (!::content.isInitialized) return
         content.removeAllViews()
+        scrollView.post { scrollView.scrollTo(0, 0) }
 
         if (tab == "CONFIG") {
-            // Botões de controle
             val ctl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            listOf("AUTO RESOLVER" to "ATTACH", "ESCANEAR" to "RESCAN", "HEAL" to "HEAL").forEach { (label, cmd) ->
+            listOf("RESOLVER" to "RESOLVE", "ESCANEAR" to "RESCAN").forEach { (label, cmd) ->
                 ctl.addView(Button(this).apply {
                     text = label
                     textSize = 9f
@@ -336,120 +366,116 @@ class OverlayService : Service() {
             }
             content.addView(ctl)
 
-            // Jogador local
             content.addView(TextView(this).apply {
                 text = "JOGADOR LOCAL"
                 setTextColor(C_ACCENT)
-                textSize = 10f
-                setPadding(0, dp(8), 0, dp(4))
+                textSize = 9f
+                setPadding(0, dp(6), 0, dp(3))
             })
             if (players.isEmpty()) {
                 content.addView(TextView(this).apply {
-                    text = "Toque em ESCANEAR para listar"
+                    text = "Toque em ESCANEAR"
                     setTextColor(C_MUTED)
                     textSize = 10f
                 })
             } else {
-                players.forEach { (addr, label) ->
+                players.take(8).forEach { (addr, label) ->
                     val sel = addr == selectedLocal
                     val btn = TextView(this).apply {
                         text = (if (sel) "● " else "○ ") + label
                         setTextColor(if (sel) Color.BLACK else C_TEXT)
-                        textSize = 11f
-                        setPadding(dp(10), dp(7), dp(10), dp(7))
-                        background = round(if (sel) C_ACCENT else C_CARD, 8, C_BORDER, if (sel) 0 else 1)
+                        textSize = 10f
+                        setPadding(dp(8), dp(5), dp(8), dp(5))
+                        background = round(if (sel) C_ACCENT else C_CARD, 7, C_BORDER, if (sel) 0 else 1)
                         setOnClickListener { client.send("LOCAL $addr") }
                     }
                     content.addView(btn, LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(4) })
+                    ).apply { bottomMargin = dp(3) })
                 }
             }
 
-
-            // Log
             content.addView(TextView(this).apply {
                 text = "LOG"
                 setTextColor(C_ACCENT)
-                textSize = 10f
-                setPadding(0, dp(8), 0, dp(4))
+                textSize = 9f
+                setPadding(0, dp(6), 0, dp(3))
             })
             logView = TextView(this).apply {
-                text = logs.joinToString("\n")
+                text = logs.takeLast(6).joinToString("\n")
                 setTextColor(C_MUTED)
                 textSize = 8f
-                setTypeface(android.graphics.Typeface.MONOSPACE)
-                background = round(C_CARD, 8, C_BORDER, 1)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setTypeface(Typeface.MONOSPACE)
+                background = round(C_CARD, 7, C_BORDER, 1)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
             }
             content.addView(logView)
+        } else if (tab == "SKINS") {
+            content.addView(TextView(this).apply {
+                text = "ID DO AVATAR (SKIN)"
+                setTextColor(C_ACCENT)
+                textSize = 9f
+                setPadding(0, 0, 0, dp(3))
+            })
+            val input = EditText(this).apply {
+                hint = "ex.: 123456"
+                setTextColor(C_TEXT)
+                setHintTextColor(C_MUTED)
+                background = round(C_CARD, 7, C_BORDER, 1)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+            }
+            content.addView(input)
+            content.addView(Button(this).apply {
+                text = "APLICAR SKIN"
+                textSize = 10f
+                setOnClickListener { client.send("SKIN ${input.text}") }
+            })
         } else {
-            if (tab == "SKINS") {
-                content.addView(TextView(this).apply {
-                    text = "ID DO AVATAR (SKIN)"
-                    setTextColor(C_ACCENT)
-                    textSize = 10f
-                    setPadding(0, 0, 0, dp(4))
-                })
-                val input = android.widget.EditText(this).apply {
-                    hint = "ex.: 123456"
-                    setTextColor(C_TEXT)
-                    setHintTextColor(C_MUTED)
-                    background = round(C_CARD, 8, C_BORDER, 1)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                }
-                content.addView(input)
-                content.addView(Button(this).apply {
-                    text = "APLICAR SKIN"
-                    setOnClickListener { client.send("SKIN ${input.text}") }
-                })
-            } else {
-                Features.all.filter { it.tab == tab }.forEach { f ->
-                    when (f.kind) {
-                        Kind.TOGGLE -> {
-                            val sw = Switch(this).apply {
-                                isChecked = state[f.id] ?: false
-                                setOnCheckedChangeListener { _, checked ->
-                                    state[f.id] = checked
-                                    client.send("SET ${f.id} ${if (checked) 1 else 0}")
+            Features.all.filter { it.tab == tab }.forEach { f ->
+                when (f.kind) {
+                    Kind.TOGGLE -> {
+                        val sw = Switch(this).apply {
+                            isChecked = state[f.id] ?: false
+                            setOnCheckedChangeListener { _, checked ->
+                                state[f.id] = checked
+                                client.send("SET ${f.id} ${if (checked) 1 else 0}")
+                            }
+                        }
+                        addCardRow(content, f.label, sw)
+                    }
+                    Kind.SLIDER -> {
+                        val box = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = round(C_CARD, 9, C_BORDER, 1)
+                            setPadding(dp(10), dp(6), dp(10), dp(2))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(4) }
+                        }
+                        val label = TextView(this).apply {
+                            text = "${f.label}: ${values[f.id] ?: f.default}"
+                            setTextColor(C_TEXT)
+                            textSize = 11f
+                        }
+                        val sb = SeekBar(this).apply {
+                            max = (f.max - f.min).toInt()
+                            progress = ((values[f.id] ?: f.default) - f.min).toInt()
+                            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                                    val v = f.min + p
+                                    values[f.id] = v
+                                    label.text = "${f.label}: $v"
+                                    client.send("SETF ${f.id} $v")
                                 }
-                            }
-                            addCardRow(content, f.label, sw)
+                                override fun onStartTrackingTouch(s: SeekBar?) {}
+                                override fun onStopTrackingTouch(s: SeekBar?) {}
+                            })
                         }
-                        Kind.SLIDER -> {
-                            val box = LinearLayout(this).apply {
-                                orientation = LinearLayout.VERTICAL
-                                background = round(C_CARD, 10, C_BORDER, 1)
-                                setPadding(dp(12), dp(8), dp(12), dp(4))
-                                layoutParams = LinearLayout.LayoutParams(
-                                    LinearLayout.LayoutParams.MATCH_PARENT,
-                                    LinearLayout.LayoutParams.WRAP_CONTENT
-                                ).apply { bottomMargin = dp(6) }
-                            }
-                            val label = TextView(this).apply {
-                                text = "${f.label}: ${values[f.id] ?: f.default}"
-                                setTextColor(C_TEXT)
-                                textSize = 12f
-                            }
-                            val sb = SeekBar(this).apply {
-                                max = (f.max - f.min).toInt()
-                                progress = ((values[f.id] ?: f.default) - f.min).toInt()
-                                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                                    override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                                        val v = f.min + p
-                                        values[f.id] = v
-                                        label.text = "${f.label}: $v"
-                                        client.send("SETF ${f.id} $v")
-                                    }
-                                    override fun onStartTrackingTouch(s: SeekBar?) {}
-                                    override fun onStopTrackingTouch(s: SeekBar?) {}
-                                })
-                            }
-                            box.addView(label)
-                            box.addView(sb)
-                            content.addView(box)
-                        }
+                        box.addView(label)
+                        box.addView(sb)
+                        content.addView(box)
                     }
                 }
             }
