@@ -10,8 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -28,7 +28,6 @@ constexpr const char* kPackage = "com.dts.freefireth";
 
 struct FoundPlayer {
     uintptr_t addr = 0;
-    uint32_t team = 0;
     uintptr_t nick_ptr = 0;
     uintptr_t cam_tf = 0;
     std::string nick;
@@ -41,8 +40,6 @@ std::atomic<uintptr_t> g_local_player{0};
 
 std::mutex g_players_mu;
 std::vector<FoundPlayer> g_players;
-std::mutex g_feat_mu;
-std::map<std::string, bool> g_features;
 std::atomic<bool> g_scan_truncated{false};
 
 int g_cur_hp_off = -1;
@@ -100,18 +97,26 @@ bool plausible_ptr(uintptr_t p) {
     return p > 0x10000 && p < 0x00007fffffffffffULL && (p % 8) == 0;
 }
 
-std::string read_string(uintptr_t s) {
-    if (!plausible_ptr(s)) return {};
+bool read_string(uintptr_t s, std::string& out) {
+    out.clear();
+    if (!plausible_ptr(s)) return false;
     int32_t len = 0;
-    if (!rd(s + g_off.string_length, len) || len <= 0 || len > 64) return {};
+    if (!rd(s + g_off.string_length, len)) return false;
+    if (len < 2 || len > 16) return false;
     std::u16string w(len, u'\0');
-    if (!read_mem(g_pid.load(), s + g_off.string_chars, w.data(), len * 2)) return {};
-    std::string out;
+    if (!read_mem(g_pid.load(), s + g_off.string_chars, w.data(), len * 2)) return false;
+    bool has_alnum = false;
     for (char16_t c : w) {
-        if (c >= 0x20 && c <= 0x7e) out += static_cast<char>(c);
-        else if (c != 0) out += '?';
+        if (c < 0x20 || c > 0x7e) return false;
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+            has_alnum = true;
+        }
+        out += static_cast<char>(c);
     }
-    return out;
+    if (!has_alnum) return false;
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    return out.size() >= 2;
 }
 
 bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
@@ -149,19 +154,22 @@ Decoded decode_getter(uint64_t rva) {
     Decoded d;
     if (g_pid < 0 || g_base == 0) return d;
     uintptr_t addr = g_base.load() + rva;
-    uint32_t ins[24] = {};
+    uint32_t ins[32] = {};
     if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) return d;
-    for (int i = 0; i < 24; ++i) {
+    for (int i = 0; i < 32; ++i) {
         uint32_t in = ins[i];
         if (in == 0xD65F03C0) break;
         uint32_t op22 = in & 0xFFC00000;
         uint32_t imm12 = (in >> 10) & 0xFFF;
         uint32_t rn = (in >> 5) & 0x1F;
-        if (rn != 0) continue;
+        uint32_t rt = in & 0x1F;
+        if (rn != 0 || rt != 0) continue;
         if (op22 == 0xB9400000) { d.off = imm12 * 4; d.kind = 'W'; return d; }
         if (op22 == 0xF9400000) { d.off = imm12 * 8; d.kind = 'X'; return d; }
         if (op22 == 0xBD400000) { d.off = imm12 * 4; d.kind = 'S'; return d; }
         if (op22 == 0xFD400000) { d.off = imm12 * 8; d.kind = 'D'; return d; }
+        if (op22 == 0x39400000) { d.off = imm12;     d.kind = 'W'; return d; }
+        if (op22 == 0x79400000) { d.off = imm12 * 2; d.kind = 'W'; return d; }
     }
     return d;
 }
@@ -186,6 +194,25 @@ double read_max_hp(int pid, uintptr_t lp) {
     return 200.0;
 }
 
+bool check_player(int pid, uintptr_t addr, FoundPlayer& out) {
+    uintptr_t nick = 0;
+    if (!read_mem(pid, addr + g_off.player_original_nick_name, &nick, 8)) return false;
+    std::string name;
+    if (!read_string(nick, name)) return false;
+
+    uintptr_t cam = 0, fol = 0, av = 0;
+    read_mem(pid, addr + g_off.player_main_camera_transform, &cam, 8);
+    read_mem(pid, addr + g_off.player_follow_camera, &fol, 8);
+    read_mem(pid, addr + g_off.player_avatar_manager, &av, 8);
+    int good = (plausible_ptr(cam) ? 1 : 0) +
+               (plausible_ptr(fol) ? 1 : 0) +
+               (plausible_ptr(av) ? 1 : 0);
+    if (good < 2) return false;
+
+    out = {addr, nick, plausible_ptr(cam) ? cam : 0, name};
+    return true;
+}
+
 void scan_players() {
     int pid = g_pid.load();
     if (pid < 0) return;
@@ -199,8 +226,8 @@ void scan_players() {
     if (!f) return;
 
     constexpr size_t kChunk = 64 * 1024;
-    constexpr size_t kNeed = 0x518;
-    std::vector<uint8_t> buf(kChunk);
+    constexpr size_t kNeed = 0x800;
+    std::vector<uint8_t> buf(kChunk + kNeed);
     uint64_t scanned = 0;
     constexpr uint64_t kScanCap = 512ULL * 1024 * 1024;
 
@@ -211,36 +238,29 @@ void scan_players() {
         if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &rs, &re, perms, name) < 3) continue;
         if (perms[0] != 'r' || perms[1] != 'w') continue;
         if (strstr(name, ".so") || strstr(name, ".dex")) continue;
-        size_t rlen = re - rs;
-        if (rlen < kNeed) continue;
+        if (re - rs < kNeed) continue;
+
         for (uintptr_t a = rs; a + kNeed <= re; a += kChunk) {
             if (scanned >= kScanCap) {
                 g_scan_truncated = true;
                 break;
             }
-            size_t n = std::min(kChunk, static_cast<size_t>(re - a));
+            size_t n = std::min(buf.size(), static_cast<size_t>(re - a));
             if (n < kNeed) break;
             if (!read_mem(pid, a, buf.data(), n)) continue;
             scanned += n;
+
             for (size_t i = 0; i + kNeed <= n; i += 8) {
-                uint32_t team = 0;
-                memcpy(&team, buf.data() + i + g_off.player_team_mode_id, 4);
-                if (team > 64) continue;
-                uintptr_t nick = 0, cam = 0;
-                memcpy(&nick, buf.data() + i + g_off.player_original_nick_name, 8);
-                memcpy(&cam, buf.data() + i + g_off.player_main_camera_transform, 8);
-                if (!plausible_ptr(nick)) continue;
-                std::string name = read_string(nick);
-                if (name.size() < 2) continue;
-                uintptr_t addr = a + i;
-                if (seen.insert(addr).second) {
-                    found.push_back({addr, team, nick, plausible_ptr(cam) ? cam : 0, name});
-                    if (found.size() >= 200) break;
+                FoundPlayer fp;
+                if (!check_player(pid, a + i, fp)) continue;
+                if (seen.insert(fp.addr).second) {
+                    found.push_back(std::move(fp));
+                    if (found.size() >= 64) break;
                 }
             }
-            if (found.size() >= 200) break;
+            if (found.size() >= 64) break;
         }
-        if (found.size() >= 200) break;
+        if (found.size() >= 64) break;
     }
     fclose(f);
     std::lock_guard<std::mutex> lk(g_players_mu);
@@ -252,17 +272,17 @@ std::string auto_resolve() {
     auto hp = decode_getter(MethodRva::Player_get_CurHP);
     g_cur_hp_off = hp.off;
     g_cur_hp_kind = hp.kind;
-    if (hp.off >= 0) g_off.player_cur_hp = (uint64_t)hp.off;
+    if (hp.off >= 0) g_off.player_cur_hp = static_cast<uint64_t>(hp.off);
 
     auto mhp = decode_getter(MethodRva::Player_get_MaxHP);
     g_max_hp_off = mhp.off;
     g_max_hp_kind = mhp.kind;
 
     o << "RESOLVE curHP=";
-    if (hp.off >= 0) o << hexv((uintptr_t)hp.off) << " (" << hp.kind << ")";
+    if (hp.off >= 0) o << hexv(static_cast<uintptr_t>(hp.off)) << " (" << hp.kind << ")";
     else o << "UNKNOWN";
     o << " maxHP=";
-    if (mhp.off >= 0) o << hexv((uintptr_t)mhp.off) << " (" << mhp.kind << ")";
+    if (mhp.off >= 0) o << hexv(static_cast<uintptr_t>(mhp.off)) << " (" << mhp.kind << ")";
     else o << "UNKNOWN";
     return o.str();
 }
@@ -288,7 +308,7 @@ std::string attach() {
         cnt = g_players.size();
     }
     std::ostringstream o;
-    o << "OK pid=" << pid << " base=" << hexv(base) << " players=" << cnt << " | " << res;
+    o << "OK pid=" << pid << " players=" << cnt << " | " << res;
     return o.str();
 }
 
@@ -301,8 +321,9 @@ std::string status() {
         cnt = g_players.size();
     }
     std::ostringstream o;
-    o << "STATUS players=" << cnt << " local=" << hexv(g_local_player.load())
-      << " curHP=" << (g_cur_hp_off >= 0 ? hexv((uintptr_t)g_cur_hp_off) : "UNKNOWN");
+    o << "STATUS players=" << cnt
+      << " local=" << hexv(g_local_player.load())
+      << " curHP=" << (g_cur_hp_off >= 0 ? hexv(static_cast<uintptr_t>(g_cur_hp_off)) : "UNKNOWN");
     return o.str();
 }
 
@@ -312,13 +333,11 @@ std::string probe() {
         std::lock_guard<std::mutex> lk(g_players_mu);
         copy = g_players;
     }
-    if (copy.empty()) return "PROBE players=0";
     std::ostringstream o;
     o << "PROBE players=" << copy.size();
-    for (size_t i = 0; i < copy.size() && i < 30; ++i) {
+    for (size_t i = 0; i < copy.size() && i < 10; ++i) {
         const auto& p = copy[i];
-        o << " [" << i << "]=" << hexv(p.addr) << " team=" << p.team
-          << " nome=\"" << p.nick << "\"";
+        o << " [" << i << "]=" << hexv(p.addr) << " nome=\"" << p.nick << "\"";
     }
     return o.str();
 }
@@ -327,9 +346,13 @@ std::string handle(const std::string& line) {
     std::istringstream in(line);
     std::string cmd;
     in >> cmd;
+
     if (cmd == "PING") return "PONG";
     if (cmd == "ATTACH") return attach();
-    if (cmd == "RESCAN" || cmd == "FIND") { scan_players(); return probe(); }
+    if (cmd == "RESCAN" || cmd == "FIND") {
+        scan_players();
+        return probe();
+    }
     if (cmd == "STATUS") return status();
     if (cmd == "PROBE") return probe();
     if (cmd == "RESOLVE") return auto_resolve();
@@ -347,7 +370,7 @@ std::string handle(const std::string& line) {
                 target = strtoull(a.c_str(), nullptr, 0);
             } else {
                 int idx = atoi(a.c_str());
-                if (idx >= 0 && idx < (int)g_players.size()) {
+                if (idx >= 0 && idx < static_cast<int>(g_players.size())) {
                     target = g_players[idx].addr;
                     nm = g_players[idx].nick;
                 }
@@ -361,8 +384,10 @@ std::string handle(const std::string& line) {
     if (cmd == "HEAL") {
         uintptr_t lp = g_local_player.load();
         if (!lp || g_cur_hp_off < 0) return "ERR sem_local_ou_curhp";
+        if (g_cur_hp_kind != 'W' && g_cur_hp_kind != 'S' && g_cur_hp_kind != 'D')
+            return "ERR tipo_hp_nao_suportado";
         double m = read_max_hp(g_pid.load(), lp);
-        bool ok = write_hp(g_pid.load(), lp, g_cur_hp_off, g_cur_hp_kind, m, (int64_t)m);
+        bool ok = write_hp(g_pid.load(), lp, g_cur_hp_off, g_cur_hp_kind, m, static_cast<int64_t>(m));
         return ok ? "OK heal" : "ERR falha_escrita";
     }
 
@@ -370,14 +395,6 @@ std::string handle(const std::string& line) {
         std::string id;
         int v = 0;
         in >> id >> v;
-        static const std::set<std::string> config = {
-            "stream_mode", "save_config", "frame_rate", "match_counter", "keybind"
-        };
-        if (config.count(id)) {
-            std::lock_guard<std::mutex> lk(g_feat_mu);
-            g_features[id] = v != 0;
-            return "OK " + id;
-        }
         return "LOCKED " + id;
     }
 
@@ -387,13 +404,17 @@ std::string handle(const std::string& line) {
         in >> id >> v;
         return "OK " + id;
     }
+
     if (cmd == "SKIN") return "LOCKED skin_changer";
     return "ERR comando_desconhecido";
 }
 
 void serve_client(int fd) {
     FILE* in = fdopen(fd, "r");
-    if (!in) { close(fd); return; }
+    if (!in) {
+        close(fd);
+        return;
+    }
     char buf[512];
     while (fgets(buf, sizeof(buf), in)) {
         std::string l(buf);
@@ -403,7 +424,6 @@ void serve_client(int fd) {
     }
     fclose(in);
 }
-
 
 } // namespace
 
