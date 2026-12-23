@@ -153,25 +153,33 @@ class OverlayService : Service() {
     }
 
     private fun renderContent() {
-        content.removeAllViews()
-        if (tab == "SKINS") {
-            content.addView(TextView(this).apply {
-                text = "ID do avatar (skin)"
-                setTextColor(Color.WHITE)
-                textSize = 12f
-            })
-            val input = EditText(this).apply {
-                hint = "ex.: 123456"
-                setTextColor(Color.WHITE)
-                setHintTextColor(0xFF6B7A90.toInt())
-            }
-            content.addView(input)
-            content.addView(Button(this).apply {
-                text = "Aplicar"
-                setOnClickListener { client.send("SKIN ${input.text}") }
-            })
-            return
+    content.removeAllViews()
+
+    if (tab == "CONFIG") {
+        content.addView(Button(this).apply {
+            text = "Resolver offsets (RESOLVE ALL)"
+            setOnClickListener { client.send("RESOLVE ALL") }
+        })
+    }
+
+    if (tab == "SKINS") {
+        content.addView(TextView(this).apply {
+            text = "ID do avatar (skin)"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+        })
+        val input = EditText(this).apply {
+            hint = "ex.: 123456"
+            setTextColor(Color.WHITE)
+            setHintTextColor(0xFF6B7A90.toInt())
         }
+        content.addView(input)
+        content.addView(Button(this).apply {
+            text = "Aplicar"
+            setOnClickListener { client.send("SKIN ${input.text}") }
+        })
+        return
+    }
 
         Features.all.filter { it.tab == tab }.forEach { f ->
             when (f.kind) {
