@@ -205,6 +205,13 @@ class OverlayService : Service() {
 
         renderContent()
 
+        if (tab == "AIM") {
+    content.addView(Button(this).apply {
+        text = "PUXAR PRA CABEÇA (SNAP)"
+        setOnClickListener { client.send("SNAP") }
+    })
+        }
+        
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else WindowManager.LayoutParams.TYPE_PHONE
@@ -360,15 +367,6 @@ class OverlayService : Service() {
                 }
             }
 
-            // God Mode em destaque
-            val sw = Switch(this).apply {
-                isChecked = state["god_mode"] ?: false
-                setOnCheckedChangeListener { _, checked ->
-                    state["god_mode"] = checked
-                    client.send("SET god_mode ${if (checked) 1 else 0}")
-                }
-            }
-            addCardRow(content, "God Mode (Vida Infinita)", sw)
 
             // Log
             content.addView(TextView(this).apply {
