@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -26,10 +29,47 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 
+class RadarView(context: Context) : View(context) {
+    var points: List<Triple<Float, Float, Float>> = emptyList()
+
+    private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC0B0E14.toInt()
+        style = Paint.Style.FILL
+    }
+    private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF00D1FF.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFF5252.toInt()
+    }
+    private val selfDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF00D1FF.toInt()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(width, height) / 2f - 6f
+        canvas.drawCircle(cx, cy, r, bg)
+        canvas.drawCircle(cx, cy, r, border)
+        canvas.drawCircle(cx, cy, 5f, selfDot)
+        val scale = r / 60f // raio de 60 metros no radar
+        for ((dx, dz, _) in points) {
+            val px = cx + dx * scale
+            val py = cy - dz * scale
+            val d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy)
+            if (d2 <= r * r) canvas.drawCircle(px, py, 6f, dot)
+        }
+    }
+}
+
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
     private var ball: TextView? = null
+    private var radar: RadarView? = null
     private lateinit var scrollView: ScrollView
     private lateinit var content: LinearLayout
     private lateinit var footer: TextView
@@ -41,7 +81,7 @@ class OverlayService : Service() {
     private val state = mutableMapOf<String, Boolean>()
     private val values = mutableMapOf<String, Float>()
     private val logs = mutableListOf<String>()
-    private val players = mutableListOf<Pair<String, String>>() // addr to nome
+    private val players = mutableListOf<Pair<String, String>>()
     private var selectedLocal = ""
 
     private val C_BG = 0xF20B0E14.toInt()
@@ -68,7 +108,6 @@ class OverlayService : Service() {
             resendState()
         }
         client.connect()
-        val dm = resources.displayMetrics
         showPanel(dp(12), dp(16))
         startForeground(1, buildNotification())
     }
@@ -87,7 +126,7 @@ class OverlayService : Service() {
             when {
                 line.startsWith("LOCKED") -> {
                     if (::footer.isInitialized) {
-                        footer.text = "Ainda não ativo nesta build: ${line.removePrefix("LOCKED ")}"
+                        footer.text = "Ainda não ativo: ${line.removePrefix("LOCKED ")}"
                         footer.setTextColor(C_MUTED)
                     }
                 }
@@ -95,17 +134,15 @@ class OverlayService : Service() {
                     parsePlayers(line)
                     appendLog("Scan: ${players.size} jogador(es)")
                 }
-                line.startsWith("RESOLVE ") -> {
-                    appendLog(line)
-                    if (::footer.isInitialized) {
-                        footer.text = line.take(90)
-                        footer.setTextColor(C_OK)
-                    }
+                line.startsWith("ESP ") -> {
+                    parseEsp(line)
+                    appendLog(line.take(80))
                 }
-                line.startsWith("OK ") || line.startsWith("ERR ") -> {
+                line.startsWith("AIMTEST ") || line.startsWith("RESOLVE ") ||
+                        line.startsWith("OK ") || line.startsWith("ERR ") -> {
                     appendLog(line)
                     if (::footer.isInitialized) {
-                        footer.text = line.take(90)
+                        footer.text = line.take(100)
                         footer.setTextColor(if (line.startsWith("ERR")) C_ERR else C_OK)
                     }
                 }
@@ -127,6 +164,53 @@ class OverlayService : Service() {
             players.add(m.groupValues[2] to m.groupValues[3])
         }
         if (tab == "CONFIG") renderContent()
+    }
+
+    private fun parseEsp(line: String) {
+        val parts = line.trim().split(" ")
+        if (parts.size < 2) return
+        val count = parts[1].toIntOrNull() ?: return
+        val pts = mutableListOf<Triple<Float, Float, Float>>()
+        var idx = 2
+        for (i in 0 until count) {
+            if (idx + 2 >= parts.size) break
+            val dx = parts[idx].toFloatOrNull() ?: break
+            val dz = parts[idx + 1].toFloatOrNull() ?: break
+            val dist = parts[idx + 2].toFloatOrNull() ?: break
+            pts.add(Triple(dx, dz, dist))
+            idx += 3
+        }
+        showRadar(pts)
+    }
+
+    private fun showRadar(pts: List<Triple<Float, Float, Float>>) {
+        val r = radar
+        if (r == null) {
+            val v = RadarView(this)
+            val size = dp(130)
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                WindowManager.LayoutParams.TYPE_PHONE
+            val lp = WindowManager.LayoutParams(
+                size, size, type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(12)
+                y = dp(70)
+            }
+            wm.addView(v, lp)
+            radar = v
+            v.points = pts
+            v.invalidate()
+        } else {
+            r.points = pts
+            r.invalidate()
+        }
     }
 
     private fun baseLp(w: Int, h: Int, type: Int) = WindowManager.LayoutParams(
@@ -239,7 +323,8 @@ class OverlayService : Service() {
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        else WindowManager.LayoutParams.TYPE_PHONE
+        else
+            WindowManager.LayoutParams.TYPE_PHONE
 
         lpPanel = baseLp(dp(panelW), WindowManager.LayoutParams.WRAP_CONTENT, type).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -286,7 +371,8 @@ class OverlayService : Service() {
         }
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        else WindowManager.LayoutParams.TYPE_PHONE
+        else
+            WindowManager.LayoutParams.TYPE_PHONE
         lpBall = baseLp(dp(48), dp(48), type).apply {
             gravity = Gravity.TOP or Gravity.START
             this.x = x; this.y = y
@@ -366,6 +452,16 @@ class OverlayService : Service() {
             }
             content.addView(ctl)
 
+            val ctl2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            listOf("AIM TESTE" to "AIMTEST", "ESP TESTE" to "ESP").forEach { (label, cmd) ->
+                ctl2.addView(Button(this).apply {
+                    text = label
+                    textSize = 9f
+                    setOnClickListener { client.send(cmd) }
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            content.addView(ctl2)
+
             content.addView(TextView(this).apply {
                 text = "JOGADOR LOCAL"
                 setTextColor(C_ACCENT)
@@ -429,75 +525,4 @@ class OverlayService : Service() {
             content.addView(Button(this).apply {
                 text = "APLICAR SKIN"
                 textSize = 10f
-                setOnClickListener { client.send("SKIN ${input.text}") }
-            })
-        } else {
-            Features.all.filter { it.tab == tab }.forEach { f ->
-                when (f.kind) {
-                    Kind.TOGGLE -> {
-                        val sw = Switch(this).apply {
-                            isChecked = state[f.id] ?: false
-                            setOnCheckedChangeListener { _, checked ->
-                                state[f.id] = checked
-                                client.send("SET ${f.id} ${if (checked) 1 else 0}")
-                            }
-                        }
-                        addCardRow(content, f.label, sw)
-                    }
-                    Kind.SLIDER -> {
-                        val box = LinearLayout(this).apply {
-                            orientation = LinearLayout.VERTICAL
-                            background = round(C_CARD, 9, C_BORDER, 1)
-                            setPadding(dp(10), dp(6), dp(10), dp(2))
-                            layoutParams = LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            ).apply { bottomMargin = dp(4) }
-                        }
-                        val label = TextView(this).apply {
-                            text = "${f.label}: ${values[f.id] ?: f.default}"
-                            setTextColor(C_TEXT)
-                            textSize = 11f
-                        }
-                        val sb = SeekBar(this).apply {
-                            max = (f.max - f.min).toInt()
-                            progress = ((values[f.id] ?: f.default) - f.min).toInt()
-                            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                                    val v = f.min + p
-                                    values[f.id] = v
-                                    label.text = "${f.label}: $v"
-                                    client.send("SETF ${f.id} $v")
-                                }
-                                override fun onStartTrackingTouch(s: SeekBar?) {}
-                                override fun onStopTrackingTouch(s: SeekBar?) {}
-                            })
-                        }
-                        box.addView(label)
-                        box.addView(sb)
-                        content.addView(box)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun buildNotification(): Notification {
-        val ch = "ffpanel"
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(ch, "NX Panel", NotificationManager.IMPORTANCE_LOW)
-        )
-        return Notification.Builder(this, ch)
-            .setContentTitle("NX Panel ativo")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .build()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        panel?.let { runCatching { wm.removeView(it) } }
-        ball?.let { runCatching { wm.removeView(it) } }
-        client.close()
-    }
-}
+                setOnClickListener { client.send("S
