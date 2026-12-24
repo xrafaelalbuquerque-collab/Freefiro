@@ -99,7 +99,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val ok = RootHelper.start(this)
             ui.post {
-                status.text = if (ok) "helper iniciado; abrindo Free Fire..." else "falha ao iniciar helper/root"
+                status.text = if (ok) "Painel iniciado; abrindo Free Fire..." else "falha ao iniciar Serviço/root"
                 if (ok) {
                     ContextCompat.startForegroundService(
                         this,
