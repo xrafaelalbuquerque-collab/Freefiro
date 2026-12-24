@@ -111,21 +111,24 @@ bool read_string(uintptr_t s, std::string& out) {
     if (!plausible_ptr(s)) return false;
     int32_t len = 0;
     if (!rd(s + g_off.string_length, len)) return false;
-    if (len < 2 || len > 16) return false;
+    if (len < 2 || len > 24) return false;
     std::u16string w(len, u'\0');
     if (!read_mem(g_pid.load(), s + g_off.string_chars, w.data(), len * 2)) return false;
-    bool has_alnum = false;
+
+    int printable = 0;
     for (char16_t c : w) {
-        if (c < 0x20 || c > 0x7e) return false;
-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-            has_alnum = true;
+        if (c < 0x20 && c != 0) return false;
+        if (c >= 0x20 && c <= 0x7e) {
+            out += static_cast<char>(c);
+            printable++;
+        } else if (c >= 0xa0) {
+            out += '?';
+            printable++;
+        } else {
+            out += '?';
         }
-        out += static_cast<char>(c);
     }
-    if (!has_alnum) return false;
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
-    return out.size() >= 2;
+    return printable >= 2;
 }
 
 bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
@@ -186,10 +189,7 @@ Decoded decode_getter(uint64_t rva) {
         else continue;
 
         d.direct_rt0 = (rt == 0);
-        if (d.direct_rt0) {
-            best = d;
-            break;
-        }
+        if (d.direct_rt0) { best = d; break; }
         if (fallback.off < 0) fallback = d;
     }
     return best.off >= 0 ? best : fallback;
@@ -206,8 +206,14 @@ double read_max_hp(int pid, uintptr_t lp) {
 }
 
 bool check_player(int pid, uintptr_t addr, FoundPlayer& out) {
+    uint32_t team = 0;
+    if (!read_mem(pid, addr + g_off.player_team_mode_id, &team, 4)) return false;
+    if (team > 64) return false;
+
     uintptr_t nick = 0;
     if (!read_mem(pid, addr + g_off.player_original_nick_name, &nick, 8)) return false;
+    if (!plausible_ptr(nick)) return false;
+
     std::string name;
     if (!read_string(nick, name)) return false;
 
@@ -215,10 +221,11 @@ bool check_player(int pid, uintptr_t addr, FoundPlayer& out) {
     read_mem(pid, addr + g_off.player_main_camera_transform, &cam, 8);
     read_mem(pid, addr + g_off.player_follow_camera, &fol, 8);
     read_mem(pid, addr + g_off.player_avatar_manager, &av, 8);
+
     int good = (plausible_ptr(cam) ? 1 : 0) +
                (plausible_ptr(fol) ? 1 : 0) +
                (plausible_ptr(av) ? 1 : 0);
-    if (good < 2) return false;
+    if (good < 1) return false;
 
     out = {addr, nick, plausible_ptr(cam) ? cam : 0, name};
     return true;
@@ -240,7 +247,7 @@ void scan_players() {
     constexpr size_t kNeed = 0x800;
     std::vector<uint8_t> buf(kChunk + kNeed);
     uint64_t scanned = 0;
-    constexpr uint64_t kScanCap = 512ULL * 1024 * 1024;
+    constexpr uint64_t kScanCap = 2048ULL * 1024 * 1024;
 
     char line[512];
     while (fgets(line, sizeof(line), f)) {
@@ -262,6 +269,14 @@ void scan_players() {
             scanned += n;
 
             for (size_t i = 0; i + kNeed <= n; i += 8) {
+                uint32_t team_buf = 0;
+                memcpy(&team_buf, buf.data() + i + g_off.player_team_mode_id, 4);
+                if (team_buf > 64) continue;
+
+                uintptr_t nick_buf = 0;
+                memcpy(&nick_buf, buf.data() + i + g_off.player_original_nick_name, 8);
+                if (!plausible_ptr(nick_buf)) continue;
+
                 FoundPlayer fp;
                 if (!check_player(pid, a + i, fp)) continue;
                 if (seen.insert(fp.addr).second) {
@@ -350,7 +365,7 @@ std::string aim_test() {
         float horiz = sqrtf(dx * dx + dz * dz);
         if (horiz < 0.5f || horiz > 500.f) continue;
         if (horiz < best_dist) {
-            float dy = (tgt[1] + 1.35f) - cam[1]; // candidato: altura peito/cabeca
+            float dy = (tgt[1] + 1.35f) - cam[1];
             best_yaw = atan2f(dx, dz);
             best_pitch = -atan2f(dy, horiz);
             best_dist = horiz;
@@ -542,10 +557,7 @@ std::string handle(const std::string& line) {
 
 void serve_client(int fd) {
     FILE* in = fdopen(fd, "r");
-    if (!in) {
-        close(fd);
-        return;
-    }
+    if (!in) { close(fd); return; }
     char buf[512];
     while (fgets(buf, sizeof(buf), in)) {
         std::string l(buf);
@@ -556,9 +568,51 @@ void serve_client(int fd) {
     fclose(in);
 }
 
+void auto_thread() {
+    for (;;) {
+        int pid = g_pid.load();
+        if (pid < 0) {
+            int p = find_pid(kPackage);
+            if (p >= 0) {
+                uintptr_t base = 0;
+                size_t size = 0;
+                if (find_module(p, "libil2cpp.so", base, size)) {
+                    g_pid = p;
+                    g_base = base;
+                    g_size = size;
+                    scan_players();
+                    auto_resolve();
+                }
+            }
+            sleep(2);
+            continue;
+        }
+
+        char pp[32];
+        snprintf(pp, sizeof(pp), "/proc/%d", pid);
+        if (access(pp, F_OK) != 0) {
+            g_pid = -1;
+            g_local_player = 0;
+            std::lock_guard<std::mutex> lk(g_players_mu);
+            g_players.clear();
+            sleep(1);
+            continue;
+        }
+
+        size_t cnt;
+        {
+            std::lock_guard<std::mutex> lk(g_players_mu);
+            cnt = g_players.size();
+        }
+        if (cnt == 0) scan_players();
+        sleep(5);
+    }
+}
+
 } // namespace
 
 int main() {
+    std::thread(auto_thread).detach();
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return 1;
     int yes = 1;
