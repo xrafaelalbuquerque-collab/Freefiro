@@ -82,6 +82,14 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    private fun openFreeFire() {
+        val i = packageManager.getLaunchIntentForPackage("com.dts.freefireth")
+        if (i != null) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(i)
+        }
+    }
+
     private fun startPanel() {
         if (!Settings.canDrawOverlays(this)) {
             status.text = "sem permissão de sobreposição"
@@ -91,12 +99,13 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val ok = RootHelper.start(this)
             ui.post {
-                status.text = if (ok) "helper iniciado; abra o Free Fire" else "falha ao iniciar helper/root"
+                status.text = if (ok) "helper iniciado; abrindo Free Fire..." else "falha ao iniciar helper/root"
                 if (ok) {
                     ContextCompat.startForegroundService(
                         this,
                         Intent(this, OverlayService::class.java)
                     )
+                    openFreeFire()
                 }
             }
         }.start()
