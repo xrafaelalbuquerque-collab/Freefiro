@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -31,12 +30,17 @@ constexpr const char* kPackage = "com.dts.freefireth";
 struct FoundPlayer {
     uintptr_t addr = 0;
     uintptr_t uma = 0;
-    uintptr_t nick_ptr = 0;
     std::string nick;
     bool is_local = false;
     bool is_team = false;
     bool has_pos = false;
     float pos[3] = {0, 0, 0};
+};
+
+struct UmaInfo {
+    uintptr_t addr = 0;
+    uint8_t is_local = 0;
+    uint8_t is_team = 0;
 };
 
 std::atomic<int> g_pid{-1};
@@ -45,11 +49,12 @@ std::atomic<size_t> g_size{0};
 std::atomic<uintptr_t> g_local_player{0};
 std::atomic<bool> g_aim_on{false};
 std::atomic<int> g_aim_part{1};
-std::atomic<float> g_fov{165.0f};
-std::atomic<bool> g_scanning{false};
 
 std::mutex g_players_mu;
 std::vector<FoundPlayer> g_players;
+
+std::atomic<int> g_pos_mode{0}; // 1 = Transform nativo, 2 = Vector3 direto
+std::atomic<uint64_t> g_pos_off{0};
 
 float g_backup_quat[4] = {};
 std::atomic<bool> g_has_backup{false};
@@ -111,33 +116,30 @@ bool plausible_ptr(uintptr_t p) {
     return p > 0x10000 && p < 0x00007fffffffffffULL && (p % 8) == 0;
 }
 
-bool read_string(uintptr_t s, std::string& out) {
+bool read_nick_string(uintptr_t s, std::string& out) {
     out.clear();
     if (!plausible_ptr(s)) return false;
     int32_t len = 0;
     if (!rd(s + g_off.string_length, len)) return false;
-    if (len < 2 || len > 24) return false;
+    if (len < 2 || len > 20) return false;
     std::u16string w(len, u'\0');
     if (!read_mem(g_pid.load(), s + g_off.string_chars, w.data(), len * 2)) return false;
 
-    int alnum = 0, qmark = 0, good = 0;
+    int valid_units = 0, ascii_alnum = 0;
     for (char16_t c : w) {
         if (c == 0) break;
         if (c < 0x20) return false;
-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-            out += static_cast<char>(c);
-            alnum++;
-            good++;
-        } else if (c >= 0x20 && c <= 0x7e) {
-            out += static_cast<char>(c);
-            good++;
-        } else {
-            out += '?';
-            qmark++;
-        }
+        valid_units++;
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ascii_alnum++;
+        if (c >= 0x20 && c <= 0x7e) out += static_cast<char>(c);
+        else out += '?';
     }
-    if (alnum < 1 || good < 2) return false;
-    if (qmark * 2 > static_cast<int>(out.size())) return false;
+    if (valid_units < 2) return false;
+    if (ascii_alnum == 0) {
+        bool has_cjk = false;
+        for (char16_t c : w) if (c >= 0x4e00 && c <= 0x9fff) has_cjk = true;
+        if (!has_cjk) return false;
+    }
     return true;
 }
 
@@ -167,7 +169,7 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
     return true;
 }
 
-bool skip_region_name(const char* name) {
+bool skip_region(const char* name) {
     if (!name || !*name) return false;
     static const char* bad[] = {".so", ".dex", ".art", ".oat", ".vdex", ".jar", ".apk", "/data/app", "/system", "/vendor"};
     for (auto b : bad) if (strstr(name, b)) return true;
@@ -182,119 +184,195 @@ bool valid_vec3(const float v[3], bool allow_zero) {
     return true;
 }
 
-bool read_transform_pos(uintptr_t tf, float out[3]) {
+bool read_native_pos(uintptr_t tf, float out[3]) {
     if (!plausible_ptr(tf)) return false;
     uintptr_t native = 0;
     if (!rd(tf + 0x10, native) || !plausible_ptr(native)) return false;
-    const uint64_t cands[] = {0x38, 0x40, 0x48, 0x50};
     float v[3];
-    for (uint64_t off : cands) {
-        if (read_mem(g_pid.load(), native + off, v, 12) && valid_vec3(v, false)) {
-            out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
-            return true;
-        }
-    }
-    return false;
-}
-
-bool get_player_pos(uintptr_t player, float out[3]) {
-    const uint64_t tf_cands[] = {0x58, 0x780, 0xb88, 0x1a08};
-    for (uint64_t off : tf_cands) {
-        uintptr_t tf = 0;
-        if (rd(player + off, tf) && read_transform_pos(tf, out)) return true;
-    }
-    return false;
+    if (!read_mem(g_pid.load(), native + 0x48, v, 12)) return false;
+    if (!valid_vec3(v, false)) return false;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+    return true;
 }
 
 bool get_camera_pos(uintptr_t lp, float out[3]) {
     uintptr_t cam_tf = 0;
-    if (rd(lp + g_off.player_main_camera_transform, cam_tf) && read_transform_pos(cam_tf, out)) return true;
-    if (get_player_pos(lp, out)) { out[1] += 1.5f; return true; }
+    if (rd(lp + g_off.player_main_camera_transform, cam_tf) && read_native_pos(cam_tf, out)) return true;
     return false;
 }
 
-struct UmaCand {
-    uintptr_t uma;
-    uint8_t is_local;
-    uint8_t is_team;
-};
+bool valid_uma(int pid, uintptr_t addr, uint8_t& is_local, uint8_t& is_team) {
+    if (!plausible_ptr(addr)) return false;
+    uint8_t flags[2] = {};
+    if (!read_mem(pid, addr + g_off.uma_is_local_player, flags, 2)) return false;
+    if (flags[0] > 1 || flags[1] > 1) return false;
 
-void scan_anchor() {
+    uint32_t avatar_id = 0;
+    if (!read_mem(pid, addr + 0x30, &avatar_id, 4) || avatar_id == 0) return false;
+
+    float h = 0.0f, r = 0.0f;
+    if (!read_mem(pid, addr + 0x140, &h, 4) || !(h > 0.5f && h < 3.0f)) return false;
+    if (!read_mem(pid, addr + 0x144, &r, 4) || !(r > 0.05f && r < 1.5f)) return false;
+
+    uintptr_t p1 = 0, p2 = 0;
+    read_mem(pid, addr + 0x20, &p1, 8);
+    read_mem(pid, addr + 0x120, &p2, 8);
+    if (!plausible_ptr(p1) && !plausible_ptr(p2)) return false;
+
+    is_local = flags[0];
+    is_team = flags[1];
+    return true;
+}
+
+void calibrate_pos(uintptr_t lp) {
+    float cam[3];
+    if (!get_camera_pos(lp, cam)) return;
+
+    int best_mode = 0;
+    uint64_t best_off = 0;
+    float best_dist = 1e9f;
+
+    const uint64_t tf_cands[] = {0x58, 0x780, 0xb88, 0x1a08};
+    for (uint64_t off : tf_cands) {
+        uintptr_t tf = 0;
+        if (!rd(lp + off, tf)) continue;
+        float p[3];
+        if (!read_native_pos(tf, p)) continue;
+        float dx = p[0] - cam[0], dy = p[1] - cam[1], dz = p[2] - cam[2];
+        float d = sqrtf(dx*dx + dy*dy + dz*dz);
+        if (d > 0.05f && d < 30.0f && d < best_dist) {
+            best_dist = d; best_mode = 1; best_off = off;
+        }
+    }
+
+        const uint64_t vec_cands[] = {
+        0x110, 0x15c, 0x398, 0x3bc, 0x944, 0x950,
+        0x1c48, 0x1c54, 0x1c60, 0x1528, 0x1534, 0x1540,
+        0x154c, 0x155c, 0x1574, 0x1770, 0x177c, 0x17b4,
+        0x17c8, 0x1b28, 0x1ba0, 0x1bb4, 0xbe4, 0x868, 0xa58
+    };
+    for (uint64_t off : vec_cands) {
+        float p[3];
+        if (!read_mem(g_pid.load(), lp + off, p, 12)) continue;
+        if (!valid_vec3(p, false)) continue;
+        float dx = p[0] - cam[0], dy = p[1] - cam[1], dz = p[2] - cam[2];
+        float d = sqrtf(dx*dx + dy*dy + dz*dz);
+        if (d > 0.05f && d < 30.0f && d < best_dist) {
+            best_dist = d; best_mode = 2; best_off = off;
+        }
+    }
+
+    if (best_mode != 0) {
+        g_pos_mode = best_mode;
+        g_pos_off = best_off;
+    }
+}
+
+bool get_player_pos(uintptr_t player, float out[3]) {
+    int mode = g_pos_mode.load();
+    uint64_t off = g_pos_off.load();
+    if (mode == 1) {
+        uintptr_t tf = 0;
+        if (!rd(player + off, tf)) return false;
+        return read_native_pos(tf, out);
+    }
+    if (mode == 2) {
+        float v[3];
+        if (!read_mem(g_pid.load(), player + off, v, 12)) return false;
+        if (!valid_vec3(v, false)) return false;
+        out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+        return true;
+    }
+    return false;
+}
+
+void scan_all_and_calibrate() {
     int pid = g_pid.load();
     if (pid < 0) return;
 
-    std::vector<UmaCand> umas;
-    std::map<uintptr_t, size_t> uma_idx;
+    std::vector<UmaInfo> umas;
+    std::set<uintptr_t> uma_seen;
 
-        // Passo 1: achar UMAData válidos (flags em 0x80/0x81 e ponteiros em 0xe0/0x120/0x138)
+    // Passo 1: achar UMAData válidos pela altura/raio do personagem
     {
         char p[64];
         snprintf(p, sizeof(p), "/proc/%d/maps", pid);
         FILE* f = fopen(p, "r");
-        if (!f) return;
-        constexpr size_t kChunk = 64 * 1024;
-        constexpr size_t kNeed = 0x148;
-        std::vector<uint8_t> buf(kChunk + kNeed);
-        uint64_t scanned = 0;
-        constexpr uint64_t kCap = 1200ULL * 1024 * 1024;
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            uintptr_t rs = 0, re = 0;
-            char perms[8] = {}, name[256] = {};
-            if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &rs, &re, perms, name) < 3) continue;
-            if (perms[0] != 'r' || perms[1] != 'w') continue;
-            if (skip_region_name(name)) continue;
-            if (re - rs < kNeed) continue;
+        if (f) {
+            constexpr size_t kChunk = 256 * 1024;
+            constexpr size_t kNeed = 0x150;
+            std::vector<uint8_t> buf(kChunk + kNeed);
+            uint64_t scanned = 0;
+            constexpr uint64_t kCap = 900ULL * 1024 * 1024;
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                uintptr_t rs = 0, re = 0;
+                char perms[8] = {}, name[256] = {};
+                if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &rs, &re, perms, name) < 3) continue;
+                if (perms[0] != 'r' || perms[1] != 'w') continue;
+                if (skip_region(name)) continue;
+                if (re - rs < kNeed) continue;
 
-            for (uintptr_t a = rs; a + kNeed <= re; a += kChunk) {
-                if (scanned >= kCap) break;
-                size_t n = std::min(buf.size(), static_cast<size_t>(re - a));
-                if (n < kNeed) break;
-                if (!read_mem(pid, a, buf.data(), n)) continue;
-                scanned += n;
+                for (uintptr_t a = rs; a + kNeed <= re; a += kChunk) {
+                    if (scanned >= kCap) break;
+                    size_t n = std::min(buf.size(), static_cast<size_t>(re - a));
+                    if (n < kNeed) break;
+                    if (!read_mem(pid, a, buf.data(), n)) continue;
+                    scanned += n;
 
-                for (size_t i = 0; i + kNeed <= n; i += 8) {
-                    uint8_t l = buf[i + g_off.uma_is_local_player];
-                    uint8_t t = buf[i + g_off.uma_is_teammate];
-                    if (l > 1 || t > 1) continue;
+                    size_t limit = std::min(kChunk, n - kNeed);
+                    for (size_t i = 0; i <= limit; i += 8) {
+                        uint8_t lf = buf[i + g_off.uma_is_local_player];
+                        uint8_t tf = buf[i + g_off.uma_is_teammate];
+                        if (lf > 1 || tf > 1) continue;
 
-                    uintptr_t anim = 0, root = 0, skel = 0;
-                    memcpy(&anim, buf.data() + i + 0xe0, 8);
-                    memcpy(&root, buf.data() + i + 0x120, 8);
-                    memcpy(&skel, buf.data() + i + 0x138, 8);
-                    if (!plausible_ptr(anim) || !plausible_ptr(root) || !plausible_ptr(skel)) continue;
+                        uint32_t aid = 0;
+                        memcpy(&aid, buf.data() + i + 0x30, 4);
+                        if (aid == 0) continue;
 
-                    uintptr_t addr = a + i;
-                    if (uma_idx.find(addr) == uma_idx.end()) {
-                        uma_idx[addr] = umas.size();
-                        umas.push_back({addr, l, t});
-                        if (umas.size() >= 512) break;
+                        float h = 0, r = 0;
+                        memcpy(&h, buf.data() + i + 0x140, 4);
+                        if (!(h > 0.5f && h < 3.0f)) continue;
+                        memcpy(&r, buf.data() + i + 0x144, 4);
+                        if (!(r > 0.05f && r < 1.5f)) continue;
+
+                        uintptr_t p1 = 0, p2 = 0;
+                        memcpy(&p1, buf.data() + i + 0x20, 8);
+                        memcpy(&p2, buf.data() + i + 0x120, 8);
+                        if (!plausible_ptr(p1) && !plausible_ptr(p2)) continue;
+
+                        uintptr_t addr = a + i;
+                        if (uma_seen.insert(addr).second) {
+                            umas.push_back({addr, lf, tf});
+                            if (umas.size() >= 512) break;
+                        }
                     }
+                    if (umas.size() >= 512) break;
                 }
                 if (umas.size() >= 512) break;
             }
-            if (umas.size() >= 512) break;
+            fclose(f);
         }
-        fclose(f);
     }
 
     std::vector<FoundPlayer> found;
-    if (!umas.empty()) {
-        uintptr_t min_uma = UINTPTR_MAX, max_uma = 0;
-        for (auto& u : umas) {
-            if (u.uma < min_uma) min_uma = u.uma;
-            if (u.uma > max_uma) max_uma = u.uma;
-        }
 
-        // Passo 2: achar quem aponta para esses UMAData (Player + 0xb8)
+    if (!umas.empty()) {
+        std::vector<uintptr_t> uma_addrs;
+        uma_addrs.reserve(umas.size());
+        for (auto& u : umas) uma_addrs.push_back(u.addr);
+        std::sort(uma_addrs.begin(), uma_addrs.end());
+        uintptr_t min_u = uma_addrs.front(), max_u = uma_addrs.back();
+
+        // Passo 2: achar o Player cujo campo +0xB8 aponta para um UMAData válido
         char p[64];
         snprintf(p, sizeof(p), "/proc/%d/maps", pid);
         FILE* f = fopen(p, "r");
         if (f) {
-            constexpr size_t kChunk = 64 * 1024;
+            constexpr size_t kChunk = 256 * 1024;
             std::vector<uint8_t> buf(kChunk);
             uint64_t scanned = 0;
-            constexpr uint64_t kCap = 1200ULL * 1024 * 1024;
+            constexpr uint64_t kCap = 900ULL * 1024 * 1024;
             std::set<uintptr_t> seen_players;
             char line[512];
             while (fgets(line, sizeof(line), f)) {
@@ -302,10 +380,10 @@ void scan_anchor() {
                 char perms[8] = {}, name[256] = {};
                 if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &rs, &re, perms, name) < 3) continue;
                 if (perms[0] != 'r' || perms[1] != 'w') continue;
-                if (skip_region_name(name)) continue;
+                if (skip_region(name)) continue;
                 if (re - rs < 16) continue;
 
-                for (uintptr_t a = rs; a + 16 <= re; a += kChunk) {
+                for (uintptr_t a = rs; a + 8 <= re; a += kChunk) {
                     if (scanned >= kCap) break;
                     size_t n = std::min(kChunk, static_cast<size_t>(re - a));
                     if (n < 8) break;
@@ -315,40 +393,39 @@ void scan_anchor() {
                     for (size_t i = 0; i + 8 <= n; i += 8) {
                         uint64_t v = 0;
                         memcpy(&v, buf.data() + i, 8);
-                        if (v < min_uma || v > max_uma) continue;
-
-                        auto it = uma_idx.find(static_cast<uintptr_t>(v));
-                        if (it == uma_idx.end()) continue;
+                        if (v < min_u || v > max_u) continue;
+                        if (!std::binary_search(uma_addrs.begin(), uma_addrs.end(), static_cast<uintptr_t>(v))) continue;
 
                         uintptr_t field_addr = a + i;
                         if (field_addr < g_off.player_umadata) continue;
                         uintptr_t player = field_addr - g_off.player_umadata;
-                        if (!plausible_ptr(player)) continue;
-                        if (seen_players.count(player)) continue;
+                        if (!plausible_ptr(player) || seen_players.count(player)) continue;
 
                         uintptr_t check_uma = 0;
-                        if (!read_mem(pid, player + g_off.player_umadata, &check_uma, 8)) continue;
-                        if (check_uma != v) continue;
+                        if (!read_mem(pid, player + g_off.player_umadata, &check_uma, 8) || check_uma != v) continue;
 
-                        uintptr_t nick = 0;
-                        if (!read_mem(pid, player + g_off.player_original_nick_name, &nick, 8)) continue;
-                        if (!plausible_ptr(nick)) continue;
+                        uintptr_t nick_ptr = 0;
+                        if (!read_mem(pid, player + g_off.player_original_nick_name, &nick_ptr, 8)) continue;
+                        if (!plausible_ptr(nick_ptr)) continue;
 
-                        std::string name_s;
-                        if (!read_string(nick, name_s)) continue;
+                        std::string nick;
+                        if (!read_nick_string(nick_ptr, nick)) continue;
 
-                        uintptr_t av = 0;
-                        if (!read_mem(pid, player + g_off.player_avatar_manager, &av, 8)) continue;
-                        if (!plausible_ptr(av)) continue;
+                        uint32_t team_mode = 0;
+                        if (read_mem(pid, player + g_off.player_team_mode_id, &team_mode, 4) && team_mode > 200) continue;
+
+                        uint8_t is_l = 0, is_t = 0;
+                        for (auto& u : umas) {
+                            if (u.addr == static_cast<uintptr_t>(v)) { is_l = u.is_local; is_t = u.is_team; break; }
+                        }
 
                         FoundPlayer fp;
                         fp.addr = player;
-                        fp.uma = v;
-                        fp.nick_ptr = nick;
-                        fp.nick = name_s;
-                        fp.is_local = (umas[it->second].is_local == 1);
-                        fp.is_team = (umas[it->second].is_team == 1);
-                        fp.has_pos = get_player_pos(player, fp.pos);
+                        fp.uma = static_cast<uintptr_t>(v);
+                        fp.nick = nick;
+                        fp.is_local = (is_l == 1);
+                        fp.is_team = (is_t == 1);
+                        fp.has_pos = false;
 
                         seen_players.insert(player);
                         found.push_back(std::move(fp));
@@ -365,6 +442,11 @@ void scan_anchor() {
     uintptr_t local = 0;
     for (auto& fp : found) if (fp.is_local) { local = fp.addr; break; }
 
+    if (local) {
+        calibrate_pos(local);
+        for (auto& fp : found) fp.has_pos = get_player_pos(fp.addr, fp.pos);
+    }
+
     {
         std::lock_guard<std::mutex> lk(g_players_mu);
         g_players = std::move(found);
@@ -372,13 +454,27 @@ void scan_anchor() {
     g_local_player = local;
 }
 
-void start_scan_async() {
-    bool expected = false;
-    if (!g_scanning.compare_exchange_strong(expected, true)) return;
-    std::thread([] {
-        scan_anchor();
-        g_scanning = false;
-    }).detach();
+std::string status_str() {
+    std::lock_guard<std::mutex> lk(g_players_mu);
+    std::ostringstream o;
+    o << "OK players=" << g_players.size();
+    uintptr_t lp = g_local_player.load();
+    if (!lp) {
+        o << " local=none";
+    } else {
+        o << " local=found";
+        for (auto& p : g_players) {
+            if (p.addr == lp) {
+                std::string n = p.nick;
+                if (n.size() > 14) n = n.substr(0, 14);
+                o << " nick=\"" << n << "\" pos=" << (p.has_pos ? "ok" : "no")
+                  << " mode=" << (g_pos_mode.load() == 1 ? "tf" : (g_pos_mode.load() == 2 ? "vec" : "none"))
+                  << " off=" << hexv(g_pos_off.load());
+                break;
+            }
+        }
+    }
+    return o.str();
 }
 
 std::string attach() {
@@ -390,13 +486,13 @@ std::string attach() {
     g_pid = pid;
     g_base = base;
     g_size = size;
-    start_scan_async();
-    return "OK pid=" + std::to_string(pid) + " scan=started";
+    return "OK pid=" + std::to_string(pid);
 }
 
 std::string aim_on() {
     uintptr_t lp = g_local_player.load();
     if (!lp) return "ERR sem_local";
+    if (g_pos_mode.load() == 0) return "ERR pos_nao_calibrada";
     float curq[4];
     if (read_mem(g_pid.load(), lp + g_off.player_aim_quat, curq, 16)) {
         memcpy(g_backup_quat, curq, 16);
@@ -416,53 +512,32 @@ std::string aim_off() {
     return "OK AIM OFF";
 }
 
-std::string esp_cmd() {
-    std::lock_guard<std::mutex> lk(g_players_mu);
-    int enemies = 0;
-    for (auto& p : g_players) {
-        if (p.addr == g_local_player.load() || p.is_team || !p.has_pos) continue;
-        enemies++;
-    }
-    return "OK ESP enemies=" + std::to_string(enemies) + " total=" + std::to_string(g_players.size());
-}
-
-std::string status_cmd() {
-    std::lock_guard<std::mutex> lk(g_players_mu);
-    size_t cnt = g_players.size();
-    uintptr_t lp = g_local_player.load();
-    std::ostringstream o;
-    o << "OK players=" << cnt << " local=" << (lp ? "found" : "none");
-    for (auto& p : g_players) {
-        if (p.addr == lp) {
-            std::string n = p.nick;
-            if (n.size() > 14) n = n.substr(0, 14);
-            o << " nick=\"" << n << "\" pos=" << (p.has_pos ? "ok" : "no");
-            break;
-        }
-    }
-    return o.str();
-}
-
 std::string handle(const std::string& line) {
     std::istringstream in(line);
     std::string cmd;
     in >> cmd;
     if (cmd == "PING") return "PONG";
     if (cmd == "ATTACH") return attach();
-    if (cmd == "RESCAN") { start_scan_async(); return "OK scan=started"; }
+    if (cmd == "RESCAN") {
+        scan_all_and_calibrate();
+        return status_str();
+    }
     if (cmd == "AIMON") return aim_on();
     if (cmd == "AIMOFF") return aim_off();
-    if (cmd == "ESP") return esp_cmd();
-    if (cmd == "STATUS") return status_cmd();
+    if (cmd == "ESP") {
+        std::lock_guard<std::mutex> lk(g_players_mu);
+        int enemies = 0;
+        for (auto& p : g_players) {
+            if (p.addr == g_local_player.load() || p.is_team || !p.has_pos) continue;
+            enemies++;
+        }
+        return "OK ESP enemies=" + std::to_string(enemies) + " total=" + std::to_string(g_players.size());
+    }
+    if (cmd == "STATUS") return status_str();
     if (cmd == "SETPART") {
         int v = 0; in >> v;
         g_aim_part = v ? 1 : 0;
         return "OK part";
-    }
-    if (cmd == "SETFOV") {
-        float v = 120.0f; in >> v;
-        g_fov = v;
-        return "OK fov";
     }
     return "ERR comando_desconhecido";
 }
@@ -486,7 +561,7 @@ void aim_loop() {
                         if (p.addr == lp || p.is_team || !p.has_pos) continue;
                         float dx = p.pos[0] - cam[0];
                         float dz = p.pos[2] - cam[2];
-                        float d = sqrtf(dx * dx + dz * dz);
+                        float d = sqrtf(dx*dx + dz*dz);
                         if (d < 0.5f || d > 300.f) continue;
                         if (d < best_d) {
                             float h = part ? 1.65f : 1.15f;
@@ -523,44 +598,10 @@ void serve_client(int fd) {
     fclose(in);
 }
 
-void auto_thread() {
-    for (;;) {
-        int pid = g_pid.load();
-        if (pid < 0) {
-            int p = find_pid(kPackage);
-            if (p >= 0) {
-                uintptr_t base = 0;
-                size_t size = 0;
-                if (find_module(p, "libil2cpp.so", base, size)) {
-                    g_pid = p;
-                    g_base = base;
-                    g_size = size;
-                    start_scan_async();
-                }
-            }
-            sleep(2);
-            continue;
-        }
-        char pp[32];
-        snprintf(pp, sizeof(pp), "/proc/%d", pid);
-        if (access(pp, F_OK) != 0) {
-            g_pid = -1;
-            g_local_player = 0;
-            g_aim_on = false;
-            std::lock_guard<std::mutex> lk(g_players_mu);
-            g_players.clear();
-            sleep(1);
-            continue;
-        }
-        sleep(3);
-    }
-}
-
 } // namespace
 
 int main() {
     std::thread(aim_loop).detach();
-    std::thread(auto_thread).detach();
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return 1;
     int yes = 1;
