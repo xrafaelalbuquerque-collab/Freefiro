@@ -29,19 +29,29 @@ constexpr const char* kPackage = "com.dts.freefireth";
 
 struct FoundPlayer {
     uintptr_t addr = 0;
+    uintptr_t uma = 0;
     uintptr_t nick_ptr = 0;
-    uintptr_t cam_tf = 0;
     std::string nick;
+    bool is_local = false;
+    bool is_team = false;
+    float pos[3] = {0, 0, 0};
+    bool has_pos = false;
 };
 
 std::atomic<int> g_pid{-1};
 std::atomic<uintptr_t> g_base{0};
 std::atomic<size_t> g_size{0};
 std::atomic<uintptr_t> g_local_player{0};
+std::atomic<bool> g_aim_on{false};
+std::atomic<int> g_aim_target_part{0}; // 0 = peito, 1 = cabeça
+std::atomic<float> g_fov{165.0f};
 
 std::mutex g_players_mu;
 std::vector<FoundPlayer> g_players;
-std::atomic<bool> g_scan_truncated{false};
+std::mutex g_backup_mu;
+std::map<uintptr_t, float> g_backup_quat; // addr -> 4 floats guardados em array
+float g_backup_quat_data[4] = {};
+bool g_has_backup = false;
 
 int g_cur_hp_off = -1;
 char g_cur_hp_kind = 0;
@@ -87,7 +97,6 @@ bool write_mem(int pid, uintptr_t addr, const void* in, size_t len) {
     if (pid < 0 || addr < 0x10000) return false;
     iovec l{const_cast<void*>(in), len}, r{reinterpret_cast<void*>(addr), len};
     if (process_vm_writev(pid, &l, 1, &r, 1, 0) == static_cast<ssize_t>(len)) return true;
-
     char p[64];
     snprintf(p, sizeof(p), "/proc/%d/mem", pid);
     int fd = open(p, O_RDWR);
@@ -114,21 +123,21 @@ bool read_string(uintptr_t s, std::string& out) {
     if (len < 2 || len > 24) return false;
     std::u16string w(len, u'\0');
     if (!read_mem(g_pid.load(), s + g_off.string_chars, w.data(), len * 2)) return false;
-
-    int printable = 0;
+    int good = 0;
     for (char16_t c : w) {
-        if (c < 0x20 && c != 0) return false;
         if (c >= 0x20 && c <= 0x7e) {
             out += static_cast<char>(c);
-            printable++;
+            good++;
         } else if (c >= 0xa0) {
             out += '?';
-            printable++;
+            good++;
+        } else if (c == 0) {
+            break;
         } else {
-            out += '?';
+            return false;
         }
     }
-    return printable >= 2;
+    return good >= 2;
 }
 
 bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
@@ -150,7 +159,7 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
             found = true;
         }
     }
-    fclose(f);
+        fclose(f);
     if (!found) return false;
     base = mn;
     size = mx - mn;
@@ -160,16 +169,14 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
 struct Decoded {
     int off = -1;
     char kind = 0;
-    bool direct_rt0 = false;
 };
 
 Decoded decode_getter(uint64_t rva) {
-    Decoded best, fallback;
-    if (g_pid < 0 || g_base == 0) return best;
+    Decoded d;
+    if (g_pid < 0 || g_base == 0) return d;
     uintptr_t addr = g_base.load() + rva;
     uint32_t ins[40] = {};
-    if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) return best;
-
+    if (!read_mem(g_pid.load(), addr, ins, sizeof(ins))) return d;
     for (int i = 0; i < 40; ++i) {
         uint32_t in = ins[i];
         if (in == 0xD65F03C0) break;
@@ -177,57 +184,75 @@ Decoded decode_getter(uint64_t rva) {
         uint32_t imm12 = (in >> 10) & 0xFFF;
         uint32_t rn = (in >> 5) & 0x1F;
         uint32_t rt = in & 0x1F;
-        if (rn != 0) continue;
-
-        Decoded d;
-        if (op22 == 0xB9400000) { d.off = imm12 * 4; d.kind = 'W'; }
-        else if (op22 == 0xF9400000) { d.off = imm12 * 8; d.kind = 'X'; }
-        else if (op22 == 0xBD400000) { d.off = imm12 * 4; d.kind = 'S'; }
-        else if (op22 == 0xFD400000) { d.off = imm12 * 8; d.kind = 'D'; }
-        else if (op22 == 0x39400000) { d.off = imm12; d.kind = 'W'; }
-        else if (op22 == 0x79400000) { d.off = imm12 * 2; d.kind = 'W'; }
-        else continue;
-
-        d.direct_rt0 = (rt == 0);
-        if (d.direct_rt0) { best = d; break; }
-        if (fallback.off < 0) fallback = d;
+        if (rn != 0 || rt != 0) continue;
+        if (op22 == 0xB9400000) { d.off = imm12 * 4; d.kind = 'W'; return d; }
+        if (op22 == 0xF9400000) { d.off = imm12 * 8; d.kind = 'X'; return d; }
+        if (op22 == 0xBD400000) { d.off = imm12 * 4; d.kind = 'S'; return d; }
+        if (op22 == 0xFD400000) { d.off = imm12 * 8; d.kind = 'D'; return d; }
     }
-    return best.off >= 0 ? best : fallback;
+    return d;
 }
 
-double read_max_hp(int pid, uintptr_t lp) {
-    if (pid < 0 || lp < 0x10000 || g_max_hp_off < 0) return 200.0;
-    uintptr_t addr = lp + g_max_hp_off;
-    if (g_max_hp_kind == 'S') { float f = 200.0f; if (read_mem(pid, addr, &f, 4) && std::isfinite(f) && f > 1 && f < 10000) return f; }
-    if (g_max_hp_kind == 'D') { double d = 200.0; if (read_mem(pid, addr, &d, 8) && std::isfinite(d) && d > 1 && d < 10000) return d; }
-    if (g_max_hp_kind == 'W') { int32_t i = 200; if (read_mem(pid, addr, &i, 4) && i > 1 && i < 10000) return i; }
-    if (g_max_hp_kind == 'X') { int64_t x = 200; if (read_mem(pid, addr, &x, 8) && x > 1 && x < 10000) return x; }
-    return 200.0;
+bool read_vec3(uintptr_t addr, float out[3]) {
+    if (!read_mem(g_pid.load(), addr, out, 12)) return false;
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+
+bool valid_pos(float p[3]) {
+    float m = std::fabs(p[0]) + std::fabs(p[1]) + std::fabs(p[2]);
+    return m > 0.05f && m < 30000.0f;
+}
+
+bool read_transform_pos(uintptr_t tf) {
+    if (!plausible_ptr(tf)) return false;
+    uintptr_t native = 0;
+    if (!rd(tf + g_off.native_transform_cached_ptr, native) || !plausible_ptr(native)) return false;
+    const uint64_t cands[] = {0x38, 0x40, 0x48, 0x50, 0x90, 0xa0, 0x80};
+    float v[3];
+    for (uint64_t off : cands) {
+        if (read_vec3(native + off, v) && valid_pos(v)) return true;
+    }
+    return false;
+}
+
+bool get_player_pos(uintptr_t player, float out[3]) {
+    const uint64_t vec_cands[] = {g_off.player_pos_vec3_a, g_off.player_pos_vec3_b, 0x398};
+    for (uint64_t off : vec_cands) {
+        if (read_vec3(player + off, out) && valid_pos(out)) return true;
+    }
+    const uint64_t tf_cands[] = {g_off.player_transform_a, g_off.player_transform_b, g_off.player_transform_c};
+    for (uint64_t off : tf_cands) {
+        uintptr_t tf = 0;
+        if (rd(player + off, tf) && read_transform_pos(tf)) return true;
+    }
+    return false;
 }
 
 bool check_player(int pid, uintptr_t addr, FoundPlayer& out) {
-    uint32_t team = 0;
-    if (!read_mem(pid, addr + g_off.player_team_mode_id, &team, 4)) return false;
-    if (team > 64) return false;
+    uintptr_t uma = 0;
+    if (!read_mem(pid, addr + g_off.player_umadata, &uma, 8) || !plausible_ptr(uma)) return false;
+
+    uint8_t is_local = 0, is_team = 0;
+    if (!read_mem(pid, uma + g_off.uma_is_local_player, &is_local, 1)) return false;
+    read_mem(pid, uma + g_off.uma_is_teammate, &is_team, 1);
+    if (is_local > 1 || is_team > 1) return false;
 
     uintptr_t nick = 0;
-    if (!read_mem(pid, addr + g_off.player_original_nick_name, &nick, 8)) return false;
-    if (!plausible_ptr(nick)) return false;
-
+    if (!read_mem(pid, addr + g_off.player_original_nick_name, &nick, 8) || !plausible_ptr(nick)) return false;
     std::string name;
     if (!read_string(nick, name)) return false;
 
-    uintptr_t cam = 0, fol = 0, av = 0;
-    read_mem(pid, addr + g_off.player_main_camera_transform, &cam, 8);
-    read_mem(pid, addr + g_off.player_follow_camera, &fol, 8);
+    uintptr_t av = 0;
     read_mem(pid, addr + g_off.player_avatar_manager, &av, 8);
+    if (!plausible_ptr(av)) return false;
 
-    int good = (plausible_ptr(cam) ? 1 : 0) +
-               (plausible_ptr(fol) ? 1 : 0) +
-               (plausible_ptr(av) ? 1 : 0);
-    if (good < 1) return false;
-
-    out = {addr, nick, plausible_ptr(cam) ? cam : 0, name};
+    out.addr = addr;
+    out.uma = uma;
+    out.nick_ptr = nick;
+    out.nick = name;
+    out.is_local = (is_local == 1);
+    out.is_team = (is_team == 1);
+    out.has_pos = get_player_pos(addr, out.pos);
     return true;
 }
 
@@ -236,7 +261,6 @@ void scan_players() {
     if (pid < 0) return;
     std::vector<FoundPlayer> found;
     std::set<uintptr_t> seen;
-    g_scan_truncated = false;
 
     char p[64];
     snprintf(p, sizeof(p), "/proc/%d/maps", pid);
@@ -259,169 +283,32 @@ void scan_players() {
         if (re - rs < kNeed) continue;
 
         for (uintptr_t a = rs; a + kNeed <= re; a += kChunk) {
-            if (scanned >= kScanCap) {
-                g_scan_truncated = true;
-                break;
-            }
+            if (scanned >= kScanCap) break;
             size_t n = std::min(buf.size(), static_cast<size_t>(re - a));
             if (n < kNeed) break;
             if (!read_mem(pid, a, buf.data(), n)) continue;
             scanned += n;
 
             for (size_t i = 0; i + kNeed <= n; i += 8) {
-                uint32_t team_buf = 0;
-                memcpy(&team_buf, buf.data() + i + g_off.player_team_mode_id, 4);
-                if (team_buf > 64) continue;
-
-                uintptr_t nick_buf = 0;
-                memcpy(&nick_buf, buf.data() + i + g_off.player_original_nick_name, 8);
-                if (!plausible_ptr(nick_buf)) continue;
+                uintptr_t uma = 0;
+                memcpy(&uma, buf.data() + i + g_off.player_umadata, 8);
+                if (!plausible_ptr(uma)) continue;
 
                 FoundPlayer fp;
                 if (!check_player(pid, a + i, fp)) continue;
                 if (seen.insert(fp.addr).second) {
+                    if (fp.is_local) g_local_player = fp.addr;
                     found.push_back(std::move(fp));
-                    if (found.size() >= 64) break;
+                    if (found.size() >= 32) break;
                 }
             }
-            if (found.size() >= 64) break;
+            if (found.size() >= 32) break;
         }
-        if (found.size() >= 64) break;
+        if (found.size() >= 32) break;
     }
     fclose(f);
     std::lock_guard<std::mutex> lk(g_players_mu);
     g_players = std::move(found);
-}
-
-std::string auto_resolve() {
-    std::ostringstream o;
-    auto hp = decode_getter(MethodRva::Player_get_CurHP);
-    g_cur_hp_off = hp.off;
-    g_cur_hp_kind = hp.kind;
-    if (hp.off >= 0) g_off.player_cur_hp = static_cast<uint64_t>(hp.off);
-
-    auto mhp = decode_getter(MethodRva::Player_get_MaxHP);
-    g_max_hp_off = mhp.off;
-    g_max_hp_kind = mhp.kind;
-    if (mhp.off >= 0) g_off.player_max_hp = static_cast<uint64_t>(mhp.off);
-
-    o << "RESOLVE curHP=";
-    if (hp.off >= 0) o << hexv(static_cast<uintptr_t>(hp.off)) << " (" << hp.kind << (hp.direct_rt0 ? ",rt0" : ",rt?") << ")";
-    else o << "UNKNOWN";
-    o << " maxHP=";
-    if (mhp.off >= 0) o << hexv(static_cast<uintptr_t>(mhp.off)) << " (" << mhp.kind << (mhp.direct_rt0 ? ",rt0" : ",rt?") << ")";
-    else o << "UNKNOWN";
-    return o.str();
-}
-
-bool read_vec3(uintptr_t addr, float out[3]) {
-    if (!read_mem(g_pid.load(), addr, out, 12)) return false;
-    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
-}
-
-bool get_transform_pos(uintptr_t tf, float out[3]) {
-    if (!plausible_ptr(tf)) return false;
-    if (!read_vec3(tf + static_cast<uintptr_t>(g_off.transform_pos_offset), out)) return false;
-    float m = std::fabs(out[0]) + std::fabs(out[1]) + std::fabs(out[2]);
-    return m > 0.001f && m < 1e8f;
-}
-
-bool get_cam_pos(uintptr_t lp, float out[3]) {
-    uintptr_t cam_tf = 0;
-    if (!rd(lp + g_off.player_main_camera_transform, cam_tf) || !plausible_ptr(cam_tf)) return false;
-    return get_transform_pos(cam_tf, out);
-}
-
-bool get_player_pos(uintptr_t player, float out[3]) {
-    uintptr_t tf = 0;
-    if (!rd(player + g_off.entity_cached_transform, tf) || !plausible_ptr(tf)) return false;
-    return get_transform_pos(tf, out);
-}
-
-bool quat_plausible(uintptr_t lp, float q[4]) {
-    if (!read_mem(g_pid.load(), lp + g_off.player_aim_quat, q, 16)) return false;
-    for (int i = 0; i < 4; ++i) {
-        if (!std::isfinite(q[i]) || std::fabs(q[i]) > 1.05f) return false;
-    }
-    float n = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
-    return n > 0.85f && n < 1.15f;
-}
-
-std::string aim_test() {
-    uintptr_t lp = g_local_player.load();
-    if (!lp) return "ERR sem_local (selecione o jogador na CONFIG)";
-    float cam[3];
-    if (!get_cam_pos(lp, cam)) return "ERR camera_pos (offset candidato 0x460/0x38 nao validou)";
-
-    float best_yaw = 0, best_pitch = 0, best_dist = 1e9f;
-    std::string best_nick;
-    std::lock_guard<std::mutex> lk(g_players_mu);
-    for (auto& p : g_players) {
-        if (p.addr == lp) continue;
-        float tgt[3];
-        if (!get_player_pos(p.addr, tgt)) continue;
-        float dx = tgt[0] - cam[0];
-        float dz = tgt[2] - cam[2];
-        float horiz = sqrtf(dx * dx + dz * dz);
-        if (horiz < 0.5f || horiz > 500.f) continue;
-        if (horiz < best_dist) {
-            float dy = (tgt[1] + 1.35f) - cam[1];
-            best_yaw = atan2f(dx, dz);
-            best_pitch = -atan2f(dy, horiz);
-            best_dist = horiz;
-            best_nick = p.nick;
-        }
-    }
-    if (best_nick.empty()) return "ERR nenhum_alvo_com_posicao (transform 0x58/0x38 nao validou)";
-
-    std::ostringstream o;
-    o << "AIMTEST alvo=\"" << best_nick << "\" dist=" << best_dist
-      << " yaw=" << best_yaw << " pitch=" << best_pitch;
-
-    float curq[4];
-    if (g_off.player_aim_quat == UNKNOWN) {
-        o << " write=SKIP (aim_quat UNKNOWN)";
-        return o.str();
-    }
-    if (!quat_plausible(lp, curq)) {
-        o << " write=SKIP (quat candidato 0x" << std::hex << g_off.player_aim_quat << " nao parece quaternion)";
-        return o.str();
-    }
-
-    float cy = cosf(best_yaw * 0.5f), sy = sinf(best_yaw * 0.5f);
-    float cp = cosf(best_pitch * 0.5f), sp = sinf(best_pitch * 0.5f);
-    float q[4] = { cy * sp, sy * cp, -sy * sp, cy * cp };
-    bool ok = write_mem(g_pid.load(), lp + g_off.player_aim_quat, q, 16);
-    o << " write=" << (ok ? "OK" : "ERR_falha_escrita");
-    return o.str();
-}
-
-std::string esp_test() {
-    uintptr_t lp = g_local_player.load();
-    if (!lp) return "ERR sem_local";
-    float cam[3];
-    if (!get_cam_pos(lp, cam)) return "ERR camera_pos";
-
-    std::ostringstream o;
-    std::vector<std::string> pts;
-    std::lock_guard<std::mutex> lk(g_players_mu);
-    for (auto& p : g_players) {
-        if (p.addr == lp) continue;
-        float tgt[3];
-        if (!get_player_pos(p.addr, tgt)) continue;
-        float dx = tgt[0] - cam[0];
-        float dz = tgt[2] - cam[2];
-        float dist = sqrtf(dx * dx + dz * dz);
-        if (dist > 150.f) continue;
-        std::ostringstream s;
-        s << dx << " " << dz << " " << dist;
-        pts.push_back(s.str());
-        if (pts.size() >= 15) break;
-    }
-    if (pts.empty()) return "ERR nenhum_alvo_com_posicao";
-    o << "ESP " << pts.size();
-    for (auto& s : pts) o << " " << s;
-    return o.str();
 }
 
 std::string attach() {
@@ -433,49 +320,63 @@ std::string attach() {
     g_pid = pid;
     g_base = base;
     g_size = size;
-    Elf64_Ehdr eh{};
-    if (!read_mem(pid, base, &eh, sizeof(eh)) || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0)
-        return "ERR cabecalho_elf_invalido";
-
     scan_players();
-    std::string res = auto_resolve();
     size_t cnt;
+    uintptr_t lp = g_local_player.load();
     {
         std::lock_guard<std::mutex> lk(g_players_mu);
         cnt = g_players.size();
     }
     std::ostringstream o;
-    o << "OK pid=" << pid << " players=" << cnt << " | " << res;
-    return o.str();
-}
-
-std::string status() {
-    int pid = g_pid.load();
-    if (pid < 0) return "STATUS desconectado";
-    size_t cnt;
-    {
+    o << "OK pid=" << pid << " players=" << cnt;
+    if (lp) {
         std::lock_guard<std::mutex> lk(g_players_mu);
-        cnt = g_players.size();
+        for (auto& pl : g_players) {
+            if (pl.addr == lp) {
+                o << " local=\"" << pl.nick << "\" pos=" << (pl.has_pos ? "ok" : "no");
+                break;
+            }
+        }
+    } else {
+        o << " local=NONE";
     }
-    std::ostringstream o;
-    o << "STATUS players=" << cnt
-      << " local=" << hexv(g_local_player.load())
-      << " curHP=" << (g_cur_hp_off >= 0 ? hexv(static_cast<uintptr_t>(g_cur_hp_off)) : "UNKNOWN");
     return o.str();
 }
 
-std::string probe() {
+std::string aim_on() {
+    uintptr_t lp = g_local_player.load();
+    if (!lp) return "ERR sem_local";
+    float curq[4];
+    if (read_mem(g_pid.load(), lp + g_off.player_aim_quat, curq, 16)) {
+        memcpy(g_backup_quat_data, curq, 16);
+        g_has_backup = true;
+    }
+    g_aim_on = true;
+    return "OK AIM ON";
+}
+
+std::string aim_off() {
+    g_aim_on = false;
+    if (g_has_backup && g_local_player.load()) {
+        write_mem(g_pid.load(), g_local_player.load() + g_off.player_aim_quat, g_backup_quat_data, 16);
+        g_has_backup = false;
+    }
+    return "OK AIM OFF";
+}
+
+std::string esp_cmd() {
     std::vector<FoundPlayer> copy;
     {
         std::lock_guard<std::mutex> lk(g_players_mu);
         copy = g_players;
     }
     std::ostringstream o;
-    o << "PROBE players=" << copy.size();
-    for (size_t i = 0; i < copy.size() && i < 10; ++i) {
-        const auto& p = copy[i];
-        o << " [" << i << "]=" << hexv(p.addr) << " nome=\"" << p.nick << "\"";
+    int n = 0;
+    for (auto& p : copy) {
+        if (p.addr == g_local_player.load() || p.is_team || !p.has_pos) continue;
+        n++;
     }
+    o << "OK ESP enemies=" << n << " total=" << copy.size();
     return o.str();
 }
 
@@ -483,76 +384,79 @@ std::string handle(const std::string& line) {
     std::istringstream in(line);
     std::string cmd;
     in >> cmd;
-
     if (cmd == "PING") return "PONG";
     if (cmd == "ATTACH") return attach();
-    if (cmd == "RESCAN" || cmd == "FIND") {
-        scan_players();
-        return probe();
+    if (cmd == "RESCAN") { scan_players(); return attach(); }
+    if (cmd == "AIMON") return aim_on();
+    if (cmd == "AIMOFF") return aim_off();
+    if (cmd == "ESP") return esp_cmd();
+    if (cmd == "SETPART") {
+        int v = 0;
+        in >> v;
+        g_aim_target_part = v ? 1 : 0;
+        return "OK part";
     }
-    if (cmd == "STATUS") return status();
-    if (cmd == "PROBE") return probe();
-    if (cmd == "RESOLVE") return auto_resolve();
-    if (cmd == "AIMTEST") return aim_test();
-    if (cmd == "ESP") return esp_test();
-    if (cmd == "SNAP") return "LOCKED snap";
+    if (cmd == "SETFOV") {
+        float v = 120.0f;
+        in >> v;
+        g_fov = v;
+        return "OK fov";
+    }
+    if (cmd == "STATUS") {
+        return g_aim_on ? "STATUS AIM ON" : "STATUS AIM OFF";
+    }
+    return "ERR comando_desconhecido";
+}
 
-    if (cmd == "LOCAL") {
-        std::string a;
-        in >> a;
-        if (a.empty()) return "ERR uso: LOCAL <addr|index>";
-        uintptr_t target = 0;
-        std::string nm;
-        {
-            std::lock_guard<std::mutex> lk(g_players_mu);
-            if (a.rfind("0x", 0) == 0) {
-                target = strtoull(a.c_str(), nullptr, 0);
-            } else {
-                int idx = atoi(a.c_str());
-                if (idx >= 0 && idx < static_cast<int>(g_players.size())) {
-                    target = g_players[idx].addr;
-                    nm = g_players[idx].nick;
+void aim_loop() {
+    for (;;) {
+        if (g_aim_on && g_pid > 0) {
+            uintptr_t lp = g_local_player.load();
+            if (lp) {
+                float cam[3];
+                bool has_cam = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_players_mu);
+                    for (auto& p : g_players) {
+                        if (p.addr == lp && p.has_pos) {
+                            memcpy(cam, p.pos, 12);
+                            has_cam = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_cam) {
+                    float best_yaw = 0, best_pitch = 0, best_d = 1e9f;
+                    bool found = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_players_mu);
+                        for (auto& p : g_players) {
+                            if (p.addr == lp || p.is_team || !p.has_pos) continue;
+                            float dx = p.pos[0] - cam[0];
+                            float dz = p.pos[2] - cam[2];
+                            float d = sqrtf(dx*dx + dz*dz);
+                            if (d < 0.5f || d > 300.f) continue;
+                            if (d < best_d) {
+                                float h = (g_aim_target_part.load() == 1) ? 1.6f : 1.1f;
+                                float dy = (p.pos[1] + h) - cam[1];
+                                best_yaw = atan2f(dx, dz);
+                                best_pitch = -atan2f(dy, d);
+                                best_d = d;
+                                found = true;
+                            }
+                        }
+                    }
+                    if (found) {
+                        float cy = cosf(best_yaw * 0.5f), sy = sinf(best_yaw * 0.5f);
+                        float cp = cosf(best_pitch * 0.5f), sp = sinf(best_pitch * 0.5f);
+                        float q[4] = { cy * sp, sy * cp, -sy * sp, cy * cp };
+                        write_mem(g_pid.load(), lp + g_off.player_aim_quat, q, 16);
+                    }
                 }
             }
         }
-        if (!plausible_ptr(target)) return "ERR local_invalido";
-        g_local_player = target;
-        return "OK local=" + hexv(target) + (nm.empty() ? "" : " nome=\"" + nm + "\"");
+        usleep(60000);
     }
-
-    if (cmd == "HEAL") {
-        uintptr_t lp = g_local_player.load();
-        if (!lp || g_cur_hp_off < 0) return "ERR sem_local_ou_curhp";
-        if (g_cur_hp_kind != 'W' && g_cur_hp_kind != 'S' && g_cur_hp_kind != 'D')
-            return "ERR tipo_hp_nao_suportado";
-        double m = read_max_hp(g_pid.load(), lp);
-        bool ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &m, 8);
-        if (!ok && g_cur_hp_kind == 'S') {
-            float f = static_cast<float>(m);
-            ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &f, 4);
-        } else if (!ok && g_cur_hp_kind == 'W') {
-            int32_t i = static_cast<int32_t>(m);
-            ok = write_mem(g_pid.load(), lp + g_cur_hp_off, &i, 4);
-        }
-        return ok ? "OK heal" : "ERR falha_escrita";
-    }
-
-    if (cmd == "SET") {
-        std::string id;
-        int v = 0;
-        in >> id >> v;
-        return "LOCKED " + id;
-    }
-
-    if (cmd == "SETF") {
-        std::string id;
-        float v = 0;
-        in >> id >> v;
-        return "OK " + id;
-    }
-
-    if (cmd == "SKIN") return "LOCKED skin_changer";
-    return "ERR comando_desconhecido";
 }
 
 void serve_client(int fd) {
@@ -568,51 +472,10 @@ void serve_client(int fd) {
     fclose(in);
 }
 
-void auto_thread() {
-    for (;;) {
-        int pid = g_pid.load();
-        if (pid < 0) {
-            int p = find_pid(kPackage);
-            if (p >= 0) {
-                uintptr_t base = 0;
-                size_t size = 0;
-                if (find_module(p, "libil2cpp.so", base, size)) {
-                    g_pid = p;
-                    g_base = base;
-                    g_size = size;
-                    scan_players();
-                    auto_resolve();
-                }
-            }
-            sleep(2);
-            continue;
-        }
-
-        char pp[32];
-        snprintf(pp, sizeof(pp), "/proc/%d", pid);
-        if (access(pp, F_OK) != 0) {
-            g_pid = -1;
-            g_local_player = 0;
-            std::lock_guard<std::mutex> lk(g_players_mu);
-            g_players.clear();
-            sleep(1);
-            continue;
-        }
-
-        size_t cnt;
-        {
-            std::lock_guard<std::mutex> lk(g_players_mu);
-            cnt = g_players.size();
-        }
-        if (cnt == 0) scan_players();
-        sleep(5);
-    }
-}
-
 } // namespace
 
 int main() {
-    std::thread(auto_thread).detach();
+    std::thread(aim_loop).detach();
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) return 1;
     int yes = 1;
