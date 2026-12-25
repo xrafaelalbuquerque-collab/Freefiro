@@ -23,6 +23,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -106,15 +107,44 @@ class EspView(context: Context) : View(context) {
     }
 }
 
+class FovView(context: Context) : View(context) {
+    var fovDeg = 165f
+
+    private val density = resources.displayMetrics.density
+
+    private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f * density
+        color = 0xFFFF2D78.toInt()
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFF2D78.toInt()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val camHfov = 90.0
+        val half = Math.toRadians(fovDeg.coerceIn(1f, 179f) / 2.0)
+        val camHalf = Math.toRadians(camHfov / 2.0)
+        val r = ((width / 2.0) * Math.tan(half) / Math.tan(camHalf)).toFloat().coerceAtMost(width * 4f)
+        val cx = width / 2f
+        val cy = height / 2f
+        canvas.drawCircle(cx, cy, r, circlePaint)
+        canvas.drawCircle(cx, cy, 3f * density, dotPaint)
+    }
+}
+
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
     private var ball: TextView? = null
     private var espView: EspView? = null
+    private var fovView: FovView? = null
     private lateinit var content: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var client: HelperClient
     private val ui = Handler(Looper.getMainLooper())
+    private val diagBuf = StringBuilder()
 
     private var tab = "AIM"
     private val state = mutableMapOf<String, Boolean>()
@@ -146,7 +176,6 @@ class OverlayService : Service() {
         state["esp_dist"] = true
         selectedOption["aim_part"] = 1
         values["aim_fov"] = 165f
-        values["esp_fov"] = 60f
 
         client = HelperClient()
         client.onLine = { line -> onHelperLine(line) }
@@ -172,21 +201,12 @@ class OverlayService : Service() {
             if (strokeW > 0) setStroke(dp(strokeW), strokeColor)
         }
 
-    private fun showEspOverlay() {
-        if (espView != null) return
-        val v = EspView(this)
-        v.espEnabled = true
-        v.drawBox = state["esp_box"] ?: true
-        v.drawLine = state["esp_line"] ?: true
-        v.drawName = state["esp_name"] ?: true
-        v.drawDist = state["esp_dist"] ?: true
-        v.fovY = values["esp_fov"] ?: 60f
-
+    private fun fullScreenLp(): WindowManager.LayoutParams {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else
             WindowManager.LayoutParams.TYPE_PHONE
-        val lp = WindowManager.LayoutParams(
+        return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             type,
@@ -196,7 +216,18 @@ class OverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
-        wm.addView(v, lp)
+    }
+
+    private fun showEspOverlay() {
+        if (espView != null) return
+        val v = EspView(this)
+        v.espEnabled = true
+        v.drawBox = state["esp_box"] ?: true
+        v.drawLine = state["esp_line"] ?: true
+        v.drawName = state["esp_name"] ?: true
+        v.drawDist = state["esp_dist"] ?: true
+        v.fovY = 60f
+        wm.addView(v, fullScreenLp())
         espView = v
     }
 
@@ -209,13 +240,38 @@ class OverlayService : Service() {
         espView = null
     }
 
+    private fun showFovOverlay() {
+        if (fovView != null) return
+        val v = FovView(this)
+        v.fovDeg = values["aim_fov"] ?: 165f
+        wm.addView(v, fullScreenLp())
+        fovView = v
+    }
+
+    private fun hideFovOverlay() {
+        val v = fovView ?: return
+        runCatching { wm.removeView(v) }
+        fovView = null
+    }
+
     private fun onHelperLine(line: String) {
         ui.post {
             when {
+                line.startsWith("D:") -> handleDiagLine(line)
                 line.startsWith("ESP|") -> parseEspLine(line)
                 line.startsWith("ERR") -> setStatus(line, false)
                 line.startsWith("OK") -> setStatus(line, true)
             }
+        }
+    }
+
+    private fun handleDiagLine(line: String) {
+        if (line.startsWith("D: BEGIN")) diagBuf.setLength(0)
+        diagBuf.append(line).append('\n')
+        if (diagBuf.length > 1500) diagBuf.delete(0, diagBuf.length - 1500)
+        if (::statusView.isInitialized) {
+            statusView.text = diagBuf.toString()
+            statusView.setTextColor(C_OK)
         }
     }
 
@@ -354,8 +410,8 @@ class OverlayService : Service() {
         statusView = TextView(this).apply {
             text = "Desconectado"
             setTextColor(C_MUTED)
-            textSize = 8f
-            maxLines = 1
+            textSize = 7f
+            maxLines = 14
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, 0)
         }
@@ -469,6 +525,11 @@ class OverlayService : Service() {
         if (state["aimbot"] == true) client.send("AIMON")
         client.send("SETPART ${selectedOption["aim_part"] ?: 1}")
         client.send("SETFOV ${values["aim_fov"] ?: 165f}")
+        if (state["aim_show_fov"] == true) {
+            showFovOverlay()
+            fovView?.fovDeg = values["aim_fov"] ?: 165f
+            fovView?.invalidate()
+        }
         if (state["esp_on"] == true) {
             client.send("ESPON 1")
             showEspOverlay()
@@ -479,6 +540,7 @@ class OverlayService : Service() {
         state[id] = checked
         when (id) {
             "aimbot" -> client.send(if (checked) "AIMON" else "AIMOFF")
+            "aim_show_fov" -> if (checked) showFovOverlay() else hideFovOverlay()
             "esp_on" -> {
                 client.send(if (checked) "ESPON 1" else "ESPON 0")
                 if (checked) showEspOverlay() else hideEspOverlay()
@@ -527,8 +589,11 @@ class OverlayService : Service() {
                                 values[f.id] = v
                                 label.text = "${f.label}: $v"
                                 when (f.id) {
-                                    "aim_fov" -> client.send("SETFOV $v")
-                                    "esp_fov" -> { espView?.fovY = v; espView?.invalidate() }
+                                    "aim_fov" -> {
+                                        client.send("SETFOV $v")
+                                        fovView?.fovDeg = v
+                                        fovView?.invalidate()
+                                    }
                                 }
                             }
                             override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -570,6 +635,22 @@ class OverlayService : Service() {
                 }
             }
         }
+
+        if (tab == "AIM") {
+            val b = Button(this).apply {
+                text = "DIAG POS"
+                textSize = 9f
+                setOnClickListener {
+                    diagBuf.setLength(0)
+                    statusView.text = "D: aguarde..."
+                    client.send("DIAGPOS")
+                }
+            }
+            content.addView(b, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) })
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -589,6 +670,7 @@ class OverlayService : Service() {
         panel?.let { runCatching { wm.removeView(it) } }
         ball?.let { runCatching { wm.removeView(it) } }
         hideEspOverlay()
+        hideFovOverlay()
         client.close()
     }
 }
