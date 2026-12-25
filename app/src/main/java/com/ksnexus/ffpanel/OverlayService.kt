@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,18 +24,94 @@ import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.tan
+
+data class EspEntity(
+    val cx: Float,
+    val cy: Float,
+    val cz: Float,
+    val dist: Float,
+    val w: Float,
+    val h: Float,
+    val name: String
+)
+
+class EspView(context: Context) : View(context) {
+    var entities: List<EspEntity> = emptyList()
+    var enabled = false
+    var drawBox = true
+    var drawLine = true
+    var drawName = true
+    var drawDist = true
+    var fovY = 60f
+
+    private val density = resources.displayMetrics.density
+
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+        color = Color.WHITE
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 1.5f * density
+        color = 0xFF00D1FF.toInt()
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 11f * density
+        color = Color.WHITE
+        setShadowLayer(3f * density, 0f, 0f, Color.BLACK)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (!enabled || entities.isEmpty()) return
+        val fovRad = Math.toRadians(fovY.toDouble() / 2.0)
+        val focal = (0.5f * height / tan(fovRad).toFloat())
+
+        for (e in entities) {
+            if (e.cz <= 0.2f) continue
+            val sx = width / 2f + (e.cx / e.cz) * focal
+            val syFeet = height / 2f - (e.cy / e.cz) * focal
+            val syHead = height / 2f - ((e.cy + e.h) / e.cz) * focal
+            val top = min(syHead, syFeet)
+            val bottom = max(syHead, syFeet)
+            val bh = bottom - top
+            if (bh < 4f) continue
+            val bw = (e.w / e.cz) * focal
+            if (sx < -200f || sx > width + 200f || bottom < -200f || top > height + 200f) continue
+
+            if (drawLine) {
+                canvas.drawLine(width / 2f, height.toFloat(), sx, bottom, linePaint)
+            }
+            if (drawBox) {
+                canvas.drawRect(sx - bw / 2f, top, sx + bw / 2f, bottom, boxPaint)
+            }
+            if (drawName && e.name.isNotEmpty()) {
+                val tw = textPaint.measureText(e.name)
+                canvas.drawText(e.name, sx - tw / 2f, top - 6f * density, textPaint)
+            }
+            if (drawDist) {
+                val t = "${e.dist.toInt()}m"
+                val tw = textPaint.measureText(t)
+                canvas.drawText(t, sx - tw / 2f, bottom + 14f * density, textPaint)
+            }
+        }
+    }
+}
 
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
     private var ball: TextView? = null
+    private lateinit var espView: EspView
     private lateinit var content: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var client: HelperClient
@@ -42,14 +121,11 @@ class OverlayService : Service() {
     private val state = mutableMapOf<String, Boolean>()
     private val values = mutableMapOf<String, Float>()
     private val selectedOption = mutableMapOf<String, Int>()
-    private var helperStatus = "Desconectado"
-    private var statusOk = false
 
     private val C_BG = 0xF2180D21.toInt()
     private val C_SIDEBAR = 0xFF120919.toInt()
     private val C_CARD = 0xFF23142E.toInt()
     private val C_ACCENT = 0xFFFF2D78.toInt()
-    private val C_CYAN = 0xFF00D1FF.toInt()
     private val C_TEXT = Color.WHITE
     private val C_MUTED = 0xFF9B8AA6.toInt()
     private val C_BORDER = 0xFF3A234A.toInt()
@@ -64,17 +140,54 @@ class OverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        state["esp_box"] = true
+        state["esp_line"] = true
+        state["esp_name"] = true
+        state["esp_dist"] = true
+        selectedOption["aim_part"] = 1
+        values["aim_fov"] = 165f
+        values["esp_fov"] = 60f
+
+        setupEspOverlay()
+
         client = HelperClient()
         client.onLine = { line -> onHelperLine(line) }
         client.onConnected = {
-            helperStatus = "Conectado"
-            statusOk = true
-            updateStatus()
             client.send("ATTACH")
+            resendState()
         }
         client.connect()
         showPanel(dp(10), dp(16))
         startForeground(1, buildNotification())
+    }
+
+    private fun setupEspOverlay() {
+        espView = EspView(this)
+        espView.enabled = false
+        espView.drawBox = state["esp_box"] ?: true
+        espView.drawLine = state["esp_line"] ?: true
+        espView.drawName = state["esp_name"] ?: true
+        espView.drawDist = state["esp_dist"] ?: true
+        espView.fovY = values["esp_fov"] ?: 60f
+
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else
+            WindowManager.LayoutParams.TYPE_PHONE
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }
+        wm.addView(espView, lp)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -89,25 +202,57 @@ class OverlayService : Service() {
     private fun onHelperLine(line: String) {
         ui.post {
             when {
-                line.startsWith("OK AIM ON") -> setStatus("Ativado", true)
-                line.startsWith("OK AIM OFF") -> setStatus("Desativado", true)
-                line.startsWith("OK") -> setStatus(line.take(70), true)
-                line.startsWith("ERR") -> setStatus(line.take(70), false)
-                else -> setStatus(line.take(70), false)
+                line.startsWith("ESP|") -> parseEspLine(line)
+                line.startsWith("ERR") -> setStatus(line, false)
+                line.startsWith("OK") -> setStatus(line, true)
             }
         }
     }
 
     private fun setStatus(msg: String, ok: Boolean) {
-        helperStatus = msg
-        statusOk = ok
-        updateStatus()
+        if (!::statusView.isInitialized) return
+        statusView.text = msg.take(80)
+        statusView.setTextColor(if (ok) C_OK else C_ERR)
     }
 
-    private fun updateStatus() {
-        if (!::statusView.isInitialized) return
-        statusView.text = "Status: $helperStatus"
-        statusView.setTextColor(if (statusOk) C_OK else C_ERR)
+    private fun parseEspLine(line: String) {
+        val parts = line.split("|")
+        if (parts.size < 2) return
+        val count = parts[1].toIntOrNull() ?: 0
+        if (count <= 0 || parts.size < 3) {
+            espView.entities = emptyList()
+            espView.invalidate()
+            return
+        }
+        val list = ArrayList<EspEntity>(count)
+        val entries = parts[2].split(";")
+        for (entry in entries) {
+            if (entry.isEmpty()) continue
+            val f = entry.split(",")
+            if (f.size < 7) continue
+            val cx = f[0].toFloatOrNull() ?: continue
+            val cy = f[1].toFloatOrNull() ?: continue
+            val cz = f[2].toFloatOrNull() ?: continue
+            val dist = f[3].toFloatOrNull() ?: continue
+            val w = f[4].toFloatOrNull() ?: continue
+            val h = f[5].toFloatOrNull() ?: continue
+            val name = hexToUtf8(f[6])
+            list.add(EspEntity(cx, cy, cz, dist, w, h, name))
+        }
+        espView.entities = list
+        espView.invalidate()
+    }
+
+    private fun hexToUtf8(hex: String): String {
+        if (hex.isEmpty() || hex.length % 2 != 0) return "Player"
+        return try {
+            val bytes = ByteArray(hex.length / 2) {
+                hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+            }
+            String(bytes, Charsets.UTF_8)
+        } catch (_: Exception) {
+            "Player"
+        }
     }
 
     private fun baseLp(w: Int, h: Int, type: Int) = WindowManager.LayoutParams(
@@ -125,22 +270,19 @@ class OverlayService : Service() {
         }
         panel = root
 
-        // Sidebar
         val sidebar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = round(C_SIDEBAR, 14)
             setPadding(dp(8), dp(10), dp(8), dp(10))
             gravity = Gravity.CENTER_HORIZONTAL
         }
-        val logo = TextView(this).apply {
+        sidebar.addView(TextView(this).apply {
             text = "NX"
             setTextColor(C_ACCENT)
             textSize = 16f
             setTypeface(typeface, Typeface.BOLD)
             setPadding(0, 0, 0, dp(10))
-        }
-        sidebar.addView(logo)
-
+        })
         Features.tabs.forEach { name ->
             val selected = name == tab
             val btn = TextView(this).apply {
@@ -152,66 +294,63 @@ class OverlayService : Service() {
                 setPadding(dp(6), dp(8), dp(6), dp(8))
                 setOnClickListener { tab = name; renderContent() }
             }
-            sidebar.addView(btn, LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            sidebar.addView(btn, LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(6)
             })
         }
         root.addView(sidebar)
 
-                // Main area
         val main = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         root.addView(main)
 
-        // Header bar
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val title = TextView(this).apply {
-            text = "SH PROXY MENU"
+        header.addView(TextView(this).apply {
+            text = "NX SERVICES"
             setTextColor(C_TEXT)
             textSize = 11f
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val minBtn = TextView(this).apply {
+        })
+        header.addView(TextView(this).apply {
             text = "—"
             setTextColor(C_TEXT)
             textSize = 16f
             setPadding(dp(8), 0, dp(8), 0)
             setOnClickListener { collapseToBall() }
-        }
-        val closeBtn = TextView(this).apply {
+        })
+        header.addView(TextView(this).apply {
             text = "✕"
             setTextColor(C_ACCENT)
             textSize = 14f
             setPadding(dp(6), 0, 0, 0)
             setOnClickListener { stopSelf() }
-        }
-        header.addView(title)
-        header.addView(minBtn)
-        header.addView(closeBtn)
+        })
         main.addView(header)
 
-        statusView = TextView(this).apply {
-            text = "Status: Desconectado"
-            setTextColor(C_MUTED)
-            textSize = 9f
-            setPadding(0, dp(4), 0, dp(6))
-        }
-        main.addView(statusView)
-
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(250), dp(190))
+            layoutParams = LinearLayout.LayoutParams(dp(230), dp(190))
         }
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(content)
         main.addView(scroll)
 
-        renderContent()
+        statusView = TextView(this).apply {
+            text = "Desconectado"
+            setTextColor(C_MUTED)
+            textSize = 8f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
+        }
+        main.addView(statusView)
+
+                renderContent()
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -302,18 +441,41 @@ class OverlayService : Service() {
             background = round(C_CARD, 8, C_BORDER, 1)
             setPadding(dp(8), dp(5), dp(6), dp(5))
         }
-        val tv = TextView(this).apply {
+        row.addView(TextView(this).apply {
             text = title
             setTextColor(C_TEXT)
             textSize = 10f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        row.addView(tv)
+        })
         row.addView(right)
         parent.addView(row, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(4) })
+    }
+
+    private fun resendState() {
+        if (state["aimbot"] == true) client.send("AIMON")
+        client.send("SETPART ${selectedOption["aim_part"] ?: 1}")
+        client.send("SETFOV ${values["aim_fov"] ?: 165f}")
+        if (state["esp_on"] == true) client.send("ESPON 1")
+    }
+
+    private fun onToggleChanged(id: String, checked: Boolean) {
+        state[id] = checked
+        when (id) {
+            "aimbot" -> client.send(if (checked) "AIMON" else "AIMOFF")
+            "esp_on" -> {
+                client.send(if (checked) "ESPON 1" else "ESPON 0")
+                espView.enabled = checked
+                if (!checked) espView.entities = emptyList()
+                espView.invalidate()
+            }
+            "esp_box" -> { espView.drawBox = checked; espView.invalidate() }
+            "esp_line" -> { espView.drawLine = checked; espView.invalidate() }
+            "esp_name" -> { espView.drawName = checked; espView.invalidate() }
+            "esp_dist" -> { espView.drawDist = checked; espView.invalidate() }
+        }
     }
 
     private fun renderContent() {
@@ -325,17 +487,7 @@ class OverlayService : Service() {
                 Kind.TOGGLE -> {
                     val sw = Switch(this).apply {
                         isChecked = state[f.id] ?: false
-                        setOnCheckedChangeListener { _, checked ->
-                            state[f.id] = checked
-                            when (f.id) {
-                                "aimbot" -> client.send(if (checked) "AIMON" else "AIMOFF")
-                                "aim_part" -> {}
-                                else -> {
-                                    // status real para funções ainda não ligadas
-                                    setStatus("Failed (não ativo nesta build)", false)
-                                }
-                            }
-                        }
+                        setOnCheckedChangeListener { _, checked -> onToggleChanged(f.id, checked) }
                     }
                     addCardRow(content, f.label, sw)
                 }
@@ -362,7 +514,10 @@ class OverlayService : Service() {
                                 val v = f.min + p
                                 values[f.id] = v
                                 label.text = "${f.label}: $v"
-                                if (f.id == "aim_fov") client.send("SETFOV $v")
+                                when (f.id) {
+                                    "aim_fov" -> client.send("SETFOV $v")
+                                    "esp_fov" -> { espView.fovY = v; espView.invalidate() }
+                                }
                             }
                             override fun onStartTrackingTouch(s: SeekBar?) {}
                             override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -401,49 +556,7 @@ class OverlayService : Service() {
                     box.addView(sp)
                     content.addView(box)
                 }
-                Kind.RADIO -> {
-                    val box = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = round(C_CARD, 8, C_BORDER, 1)
-                        setPadding(dp(8), dp(4), dp(8), dp(4))
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(4) }
-                    }
-                    box.addView(TextView(this).apply {
-                        text = f.label
-                        setTextColor(C_MUTED)
-                        textSize = 9f
-                    })
-                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                    f.options.forEachIndexed { idx, opt ->
-                        val b = Button(this).apply {
-                            text = opt
-                            textSize = 8f
-                            setOnClickListener { selectedOption[f.id] = idx }
-                        }
-                        row.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    }
-                    box.addView(row)
-                    content.addView(box)
-                }
             }
-        }
-
-                if (tab == "CONFIG") {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(Button(this).apply {
-                text = "ESCANEAR"
-                textSize = 9f
-                setOnClickListener { client.send("RESCAN") }
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(Button(this).apply {
-                text = "TESTE ESP"
-                textSize = 9f
-                setOnClickListener { client.send("ESP") }
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            content.addView(row)
         }
     }
 
@@ -463,6 +576,7 @@ class OverlayService : Service() {
         super.onDestroy()
         panel?.let { runCatching { wm.removeView(it) } }
         ball?.let { runCatching { wm.removeView(it) } }
+        if (::espView.isInitialized) runCatching { wm.removeView(espView) }
         client.close()
     }
 }
