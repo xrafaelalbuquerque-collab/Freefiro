@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -196,7 +197,7 @@ bool skip_region(const char* name) {
 bool valid_vec3(const float v[3]) {
     if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
     float m = std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]);
-    return m > 0.01f && m < 50000.0f;
+    return m > 0.001f && m < 100000.0f;
 }
 
 bool read_vec3_at(uintptr_t addr, float out[3]) {
@@ -332,6 +333,151 @@ bool get_player_pos(uintptr_t player, float out[3]) {
         return read_vec3_at(player + off, out);
     }
     return false;
+}
+
+bool valid_quat_raw(const float q[4]) {
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(q[i])) return false;
+    float n = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+    return n > 0.7f && n < 1.3f;
+}
+
+struct Snap {
+    bool valid = false;
+    uintptr_t cam_native = 0;
+    uintptr_t lp_native = 0;
+    std::map<uint64_t, std::array<float, 3>> cam_vecs;
+    std::map<uint64_t, std::array<float, 3>> lp_vecs;
+    std::map<uint64_t, std::array<float, 3>> player_vecs;
+    std::map<uint64_t, std::array<float, 4>> cam_quats;
+    std::map<uint64_t, std::array<float, 4>> lp_quats;
+};
+
+Snap g_snap;
+std::mutex g_snap_mu;
+
+Snap take_snap() {
+    Snap s;
+    int pid = g_pid.load();
+    uintptr_t lp = g_local_player.load();
+    if (pid < 0 || !lp) return s;
+
+    uintptr_t cam_tf = 0;
+    if (!rd(lp + g_off.player_main_camera_transform, cam_tf) || !plausible_ptr(cam_tf)) return s;
+    uintptr_t cam_native = 0;
+    if (!rd(cam_tf + g_off.transform_cached_ptr, cam_native) || !plausible_ptr(cam_native)) return s;
+    s.cam_native = cam_native;
+
+    uintptr_t lp_native = 0;
+    const uint64_t tf_cands[] = {0x58, 0x780, 0xb88, 0x1a08};
+    for (uint64_t off : tf_cands) {
+        uintptr_t tf = 0;
+        if (!rd(lp + off, tf) || !plausible_ptr(tf)) continue;
+        uintptr_t nat = 0;
+        if (rd(tf + g_off.transform_cached_ptr, nat) && plausible_ptr(nat)) {
+            lp_native = nat;
+            break;
+        }
+    }
+    s.lp_native = lp_native;
+
+    for (uint64_t off = 0x28; off <= 0x88; off += 4) {
+        float v[3];
+        if (read_mem(pid, cam_native + off, v, 12) && valid_vec3(v))
+            s.cam_vecs[off] = {v[0], v[1], v[2]};
+        if (lp_native && read_mem(pid, lp_native + off, v, 12) && valid_vec3(v))
+            s.lp_vecs[off] = {v[0], v[1], v[2]};
+    }
+    for (uint64_t off = 0x28; off <= 0x78; off += 4) {
+        float q[4];
+        if (read_mem(pid, cam_native + off, q, 16) && valid_quat_raw(q))
+            s.cam_quats[off] = {q[0], q[1], q[2], q[3]};
+        if (lp_native && read_mem(pid, lp_native + off, q, 16) && valid_quat_raw(q))
+            s.lp_quats[off] = {q[0], q[1], q[2], q[3]};
+    }
+    const uint64_t pv_cands[] = {0x110, 0x28c, 0x398, 0x3bc, 0x944, 0x950, 0x1a24};
+    for (uint64_t off : pv_cands) {
+        float v[3];
+        if (read_mem(pid, lp + off, v, 12) && valid_vec3(v))
+            s.player_vecs[off] = {v[0], v[1], v[2]};
+    }
+    s.valid = true;
+    return s;
+}
+
+float vec3_dist(const std::array<float,3>& a, const std::array<float,3>& b) {
+    float dx = a[0]-b[0], dy = a[1]-b[1], dz = a[2]-b[2];
+    return sqrtf(dx*dx + dy*dy + dz*dz);
+}
+
+float quat_angle_deg(const std::array<float,4>& a, const std::array<float,4>& b) {
+    float dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
+    dot = std::fabs(dot);
+    if (dot > 1.0f) dot = 1.0f;
+    return 2.0f * acosf(dot) * 180.0f / 3.14159265f;
+}
+
+std::string diag_compare(const Snap& prev, const Snap& cur) {
+    std::ostringstream o;
+    int printed = 0;
+    auto emit = [&](const char* buf) {
+        if (printed < 16) { o << buf << "\n"; printed++; }
+    };
+
+    auto rot = [&](const char* tag, const std::map<uint64_t, std::array<float,4>>& pm,
+                   const std::map<uint64_t, std::array<float,4>>& cm, uint64_t key) {
+        auto a = pm.find(key); auto b = cm.find(key);
+        if (a == pm.end() || b == cm.end()) return;
+        float ang = quat_angle_deg(a->second, b->second);
+        if (ang > 2.0f && ang < 150.0f) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "D: ROT %s@0x%lx ang=%.1f q=%.3f,%.3f,%.3f,%.3f",
+                     tag, (unsigned long)key, ang, b->second[0], b->second[1], b->second[2], b->second[3]);
+            emit(buf);
+        }
+    };
+
+    auto mov = [&](const char* tag, const std::map<uint64_t, std::array<float,3>>& pm,
+                   const std::map<uint64_t, std::array<float,3>>& cm, uint64_t key) {
+        auto a = pm.find(key); auto b = cm.find(key);
+        if (a == pm.end() || b == cm.end()) return;
+        float d = vec3_dist(a->second, b->second);
+        if (d > 0.05f && d < 300.0f) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "D: MOVE %s@0x%lx d=%.2f v=%.2f,%.2f,%.2f",
+                     tag, (unsigned long)key, d, b->second[0], b->second[1], b->second[2]);
+            emit(buf);
+        }
+    };
+
+    rot("cam_q", prev.cam_quats, cur.cam_quats, 0x38);
+    rot("lp_q", prev.lp_quats, cur.lp_quats, 0x38);
+    mov("cam_v", prev.cam_vecs, cur.cam_vecs, 0x48);
+    mov("lp_v", prev.lp_vecs, cur.lp_vecs, 0x48);
+
+    const uint64_t pv_cands[] = {0x110, 0x28c, 0x398, 0x3bc, 0x944, 0x950, 0x1a24};
+    for (uint64_t k : pv_cands) mov("p_v", prev.player_vecs, cur.player_vecs, k);
+
+    for (auto& kv : cur.cam_quats) if (kv.first != 0x38) rot("cam_q", prev.cam_quats, cur.cam_quats, kv.first);
+    for (auto& kv : cur.lp_quats) if (kv.first != 0x38) rot("lp_q", prev.lp_quats, cur.lp_quats, kv.first);
+    for (auto& kv : cur.cam_vecs) if (kv.first != 0x48) mov("cam_v", prev.cam_vecs, cur.cam_vecs, kv.first);
+    for (auto& kv : cur.lp_vecs) if (kv.first != 0x48) mov("lp_v", prev.lp_vecs, cur.lp_vecs, kv.first);
+
+    return o.str();
+}
+
+std::string diag_pos() {
+    Snap cur = take_snap();
+    if (!cur.valid) return "D: BEGIN\nD: SNAP_FAIL (sem local/camera)\nD: END";
+    std::lock_guard<std::mutex> lk(g_snap_mu);
+    if (!g_snap.valid) {
+        g_snap = cur;
+        g_snap.valid = true;
+        return "D: BEGIN\nD: SNAP1 OK. Ande reto sem girar e toque DIAG POS de novo; depois gire a camera e toque de novo.\nD: END";
+    }
+    std::string res = diag_compare(g_snap, cur);
+    g_snap = cur;
+    if (res.empty()) res = "D: sem mudanca relevante (andou/girou?)\n";
+    return "D: BEGIN\n" + res + "D: END";
 }
 
 void scan_players() {
@@ -628,6 +774,7 @@ std::string handle(const std::string& line) {
     if (cmd == "ATTACH") return attach();
     if (cmd == "AIMON") return aim_on();
     if (cmd == "AIMOFF") return aim_off();
+    if (cmd == "DIAGPOS") return diag_pos();
     if (cmd == "ESPON") {
         int v = 0; in >> v;
         g_esp_on = (v != 0);
@@ -702,7 +849,7 @@ void auto_thread() {
             g_aim_on = false;
             g_esp_on = false;
             {
-                std::lock_guard<std::mutex> lk(g_players_mu);
+              std::lock_guard<std::mutex> lk(g_players_mu);
                 g_players.clear();
             }
             sleep(1);
