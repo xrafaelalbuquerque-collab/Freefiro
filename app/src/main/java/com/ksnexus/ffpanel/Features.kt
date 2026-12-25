@@ -19,13 +19,13 @@ object Features {
     val all = listOf(
         Feature("aimbot", "Ativar Aimbot", "AIM"),
         Feature("aim_part", "Alvo", "AIM", Kind.DROPDOWN, options = listOf("Peito", "Cabeça")),
+        Feature("aim_show_fov", "Exibir FOV", "AIM"),
         Feature("aim_fov", "FOV Aimbot", "AIM", Kind.SLIDER, 10f, 360f, 165f),
 
         Feature("esp_on", "Ativar ESP", "ESP"),
         Feature("esp_box", "Caixa", "ESP"),
         Feature("esp_line", "Linha", "ESP"),
         Feature("esp_name", "Nome", "ESP"),
-        Feature("esp_dist", "Distância", "ESP"),
-        Feature("esp_fov", "FOV Câmera", "ESP", Kind.SLIDER, 30f, 110f, 60f)
+        Feature("esp_dist", "Distância", "ESP")
     )
 }
