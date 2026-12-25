@@ -83,11 +83,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openFreeFire() {
-        val i = packageManager.getLaunchIntentForPackage("com.dts.freefireth")
-        if (i != null) {
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(i)
+        val pkgs = listOf("com.dts.freefireth", "com.dts.freefiremax")
+
+        for (pkg in pkgs) {
+            try {
+                val p = Runtime.getRuntime().exec(
+                    arrayOf("su", "-c", "monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+                )
+                val code = p.waitFor()
+                if (code == 0) return
+            } catch (_: Exception) {
+            }
         }
+
+        for (pkg in pkgs) {
+            val i = packageManager.getLaunchIntentForPackage(pkg)
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+                return
+            }
+        }
+
+        status.text = "não consegui abrir o Free Fire; abra manualmente"
     }
 
     private fun startPanel() {
@@ -99,13 +117,13 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val ok = RootHelper.start(this)
             ui.post {
-                status.text = if (ok) "Painel iniciado; abrindo Free Fire..." else "falha ao iniciar Serviço/root"
+                status.text = if (ok) "helper iniciado; abrindo Free Fire..." else "falha ao iniciar helper/root"
                 if (ok) {
                     ContextCompat.startForegroundService(
                         this,
                         Intent(this, OverlayService::class.java)
                     )
-                    openFreeFire()
+                    ui.postDelayed({ openFreeFire() }, 600)
                 }
             }
         }.start()
