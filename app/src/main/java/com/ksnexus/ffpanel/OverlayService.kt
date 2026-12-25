@@ -46,7 +46,7 @@ data class EspEntity(
 
 class EspView(context: Context) : View(context) {
     var entities: List<EspEntity> = emptyList()
-    var enabled = false
+    var espEnabled = false
     var drawBox = true
     var drawLine = true
     var drawName = true
@@ -72,7 +72,7 @@ class EspView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (!enabled || entities.isEmpty()) return
+        if (!espEnabled || entities.isEmpty()) return
         val fovRad = Math.toRadians(fovY.toDouble() / 2.0)
         val focal = (0.5f * height / tan(fovRad).toFloat())
 
@@ -164,7 +164,7 @@ class OverlayService : Service() {
 
     private fun setupEspOverlay() {
         espView = EspView(this)
-        espView.enabled = false
+        espView.espEnabled = false
         espView.drawBox = state["esp_box"] ?: true
         espView.drawLine = state["esp_line"] ?: true
         espView.drawName = state["esp_name"] ?: true
@@ -467,7 +467,7 @@ class OverlayService : Service() {
             "aimbot" -> client.send(if (checked) "AIMON" else "AIMOFF")
             "esp_on" -> {
                 client.send(if (checked) "ESPON 1" else "ESPON 0")
-                espView.enabled = checked
+                espView.espEnabled = checked
                 if (!checked) espView.entities = emptyList()
                 espView.invalidate()
             }
