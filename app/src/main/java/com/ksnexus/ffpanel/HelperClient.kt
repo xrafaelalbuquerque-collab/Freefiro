@@ -24,35 +24,30 @@ class HelperClient {
                     writer = BufferedWriter(OutputStreamWriter(s.getOutputStream()))
                     ui.post {
                         onConnected?.invoke()
-                        onLine?.invoke("conectado ao helper")
+                        onLine?.invoke("OK conectado ao helper")
                     }
                     BufferedReader(InputStreamReader(s.getInputStream())).forEachLine { line ->
                         ui.post { onLine?.invoke(line) }
                     }
                     return@Thread
                 } catch (_: Exception) {
-                    try {
-                        Thread.sleep(500)
-                    } catch (_: InterruptedException) {
-                    }
+                    try { Thread.sleep(500) } catch (_: InterruptedException) {}
                 }
             }
-            ui.post { onLine?.invoke("helper offline: porta 27015 nao respondeu") }
+            ui.post { onLine?.invoke("ERR helper offline") }
         }.start()
     }
 
     @Synchronized
     fun send(cmd: String) {
-        Thread {
-            try {
-                writer?.apply {
-                    write(cmd)
-                    newLine()
-                    flush()
-                }
-            } catch (_: Exception) {
+        try {
+            writer?.apply {
+                write(cmd)
+                newLine()
+                flush()
             }
-        }.start()
+        } catch (_: Exception) {
+        }
     }
 
     fun close() {
