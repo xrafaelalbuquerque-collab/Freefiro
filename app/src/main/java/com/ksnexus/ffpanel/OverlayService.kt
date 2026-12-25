@@ -23,7 +23,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -111,7 +110,7 @@ class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
     private var ball: TextView? = null
-    private lateinit var espView: EspView
+    private var espView: EspView? = null
     private lateinit var content: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var client: HelperClient
@@ -149,27 +148,39 @@ class OverlayService : Service() {
         values["aim_fov"] = 165f
         values["esp_fov"] = 60f
 
-        setupEspOverlay()
-
         client = HelperClient()
         client.onLine = { line -> onHelperLine(line) }
         client.onConnected = {
             client.send("ATTACH")
             resendState()
         }
+        client.onDisconnected = { setStatus("Desconectado", false) }
+        client.onNeedRestart = {
+            Thread { RootHelper.start(applicationContext) }.start()
+        }
         client.connect()
         showPanel(dp(10), dp(16))
         startForeground(1, buildNotification())
     }
 
-    private fun setupEspOverlay() {
-        espView = EspView(this)
-        espView.espEnabled = false
-        espView.drawBox = state["esp_box"] ?: true
-        espView.drawLine = state["esp_line"] ?: true
-        espView.drawName = state["esp_name"] ?: true
-        espView.drawDist = state["esp_dist"] ?: true
-        espView.fovY = values["esp_fov"] ?: 60f
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun round(color: Int, radius: Int, strokeColor: Int = 0, strokeW: Int = 0) =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
+            if (strokeW > 0) setStroke(dp(strokeW), strokeColor)
+        }
+
+    private fun showEspOverlay() {
+        if (espView != null) return
+        val v = EspView(this)
+        v.espEnabled = true
+        v.drawBox = state["esp_box"] ?: true
+        v.drawLine = state["esp_line"] ?: true
+        v.drawName = state["esp_name"] ?: true
+        v.drawDist = state["esp_dist"] ?: true
+        v.fovY = values["esp_fov"] ?: 60f
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -184,20 +195,19 @@ class OverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
-        wm.addView(espView, lp)
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        wm.addView(v, lp)
+        espView = v
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun round(color: Int, radius: Int, strokeColor: Int = 0, strokeW: Int = 0) =
-        GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = dp(radius).toFloat()
-            if (strokeW > 0) setStroke(dp(strokeW), strokeColor)
-        }
+    private fun hideEspOverlay() {
+        val v = espView ?: return
+        v.espEnabled = false
+        v.entities = emptyList()
+        v.invalidate()
+        runCatching { wm.removeView(v) }
+        espView = null
+    }
 
     private fun onHelperLine(line: String) {
         ui.post {
@@ -220,8 +230,8 @@ class OverlayService : Service() {
         if (parts.size < 2) return
         val count = parts[1].toIntOrNull() ?: 0
         if (count <= 0 || parts.size < 3) {
-            espView.entities = emptyList()
-            espView.invalidate()
+            espView?.entities = emptyList()
+            espView?.invalidate()
             return
         }
         val list = ArrayList<EspEntity>(count)
@@ -239,8 +249,9 @@ class OverlayService : Service() {
             val name = hexToUtf8(f[6])
             list.add(EspEntity(cx, cy, cz, dist, w, h, name))
         }
-        espView.entities = list
-        espView.invalidate()
+        val v = espView ?: return
+        v.entities = list
+        v.invalidate()
     }
 
     private fun hexToUtf8(hex: String): String {
@@ -350,7 +361,7 @@ class OverlayService : Service() {
         }
         main.addView(statusView)
 
-                renderContent()
+        renderContent()
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -458,7 +469,10 @@ class OverlayService : Service() {
         if (state["aimbot"] == true) client.send("AIMON")
         client.send("SETPART ${selectedOption["aim_part"] ?: 1}")
         client.send("SETFOV ${values["aim_fov"] ?: 165f}")
-        if (state["esp_on"] == true) client.send("ESPON 1")
+        if (state["esp_on"] == true) {
+            client.send("ESPON 1")
+            showEspOverlay()
+        }
     }
 
     private fun onToggleChanged(id: String, checked: Boolean) {
@@ -467,14 +481,12 @@ class OverlayService : Service() {
             "aimbot" -> client.send(if (checked) "AIMON" else "AIMOFF")
             "esp_on" -> {
                 client.send(if (checked) "ESPON 1" else "ESPON 0")
-                espView.espEnabled = checked
-                if (!checked) espView.entities = emptyList()
-                espView.invalidate()
+                if (checked) showEspOverlay() else hideEspOverlay()
             }
-            "esp_box" -> { espView.drawBox = checked; espView.invalidate() }
-            "esp_line" -> { espView.drawLine = checked; espView.invalidate() }
-            "esp_name" -> { espView.drawName = checked; espView.invalidate() }
-            "esp_dist" -> { espView.drawDist = checked; espView.invalidate() }
+            "esp_box" -> { espView?.drawBox = checked; espView?.invalidate() }
+            "esp_line" -> { espView?.drawLine = checked; espView?.invalidate() }
+            "esp_name" -> { espView?.drawName = checked; espView?.invalidate() }
+            "esp_dist" -> { espView?.drawDist = checked; espView?.invalidate() }
         }
     }
 
@@ -516,7 +528,7 @@ class OverlayService : Service() {
                                 label.text = "${f.label}: $v"
                                 when (f.id) {
                                     "aim_fov" -> client.send("SETFOV $v")
-                                    "esp_fov" -> { espView.fovY = v; espView.invalidate() }
+                                    "esp_fov" -> { espView?.fovY = v; espView?.invalidate() }
                                 }
                             }
                             override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -576,7 +588,7 @@ class OverlayService : Service() {
         super.onDestroy()
         panel?.let { runCatching { wm.removeView(it) } }
         ball?.let { runCatching { wm.removeView(it) } }
-        if (::espView.isInitialized) runCatching { wm.removeView(espView) }
+        hideEspOverlay()
         client.close()
     }
 }
