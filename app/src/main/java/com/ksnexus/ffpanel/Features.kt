@@ -1,6 +1,6 @@
 package com.ksnexus.ffpanel
 
-enum class Kind { TOGGLE, SLIDER, RADIO, DROPDOWN }
+enum class Kind { TOGGLE, SLIDER, DROPDOWN }
 
 data class Feature(
     val id: String,
@@ -14,26 +14,18 @@ data class Feature(
 )
 
 object Features {
-    val tabs = listOf("AIM", "ESP", "EXPLOITS", "SKINS", "CONFIG")
+    val tabs = listOf("AIM", "ESP")
 
     val all = listOf(
         Feature("aimbot", "Ativar Aimbot", "AIM"),
-        Feature("aim_walls", "Puxar em Paredes", "AIM"),
-        Feature("aim_show_fov", "Exibir FOV", "AIM"),
-        Feature("aim_fov", "Regular FOV", "AIM", Kind.SLIDER, 10f, 360f, 165f),
-        Feature("aim_part", "Puxada", "AIM", Kind.DROPDOWN, options = listOf("Peito", "Cabeça")),
-        Feature("aim_mode", "Tipo de Aimbot", "AIM", Kind.RADIO, options = listOf("Ao Atirar", "Ao Olhar")),
-        Feature("esp_box", "Caixa/Box", "ESP"),
-        Feature("esp_name", "Name", "ESP"),
-        Feature("esp_health", "Barra de Vida", "ESP"),
-        Feature("esp_dist", "Distância", "ESP"),
+        Feature("aim_part", "Alvo", "AIM", Kind.DROPDOWN, options = listOf("Peito", "Cabeça")),
+        Feature("aim_fov", "FOV Aimbot", "AIM", Kind.SLIDER, 10f, 360f, 165f),
+
+        Feature("esp_on", "Ativar ESP", "ESP"),
+        Feature("esp_box", "Caixa", "ESP"),
         Feature("esp_line", "Linha", "ESP"),
-        Feature("headtrick", "HeadTrick", "EXPLOITS"),
-        Feature("soco_longe", "Soco Longe", "EXPLOITS"),
-        Feature("insta_reload", "Insta Reload", "EXPLOITS"),
-        Feature("no_recoil", "No Recoil", "EXPLOITS"),
-        Feature("fast_medkit", "Fast MedKit", "EXPLOITS"),
-        Feature("stream_mode", "Stream Mode", "CONFIG"),
-        Feature("save_config", "Save Config", "CONFIG")
+        Feature("esp_name", "Nome", "ESP"),
+        Feature("esp_dist", "Distância", "ESP"),
+        Feature("esp_fov", "FOV Câmera", "ESP", Kind.SLIDER, 30f, 110f, 60f)
     )
 }
