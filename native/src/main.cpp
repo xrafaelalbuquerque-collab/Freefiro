@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -41,26 +42,22 @@ struct FoundPlayer {
     float radius = 0.35f;
 };
 
-struct UmaInfo {
-    uintptr_t addr = 0;
-    uint8_t is_local = 0;
-    uint8_t is_team = 0;
-};
-
 std::atomic<int> g_pid{-1};
 std::atomic<uintptr_t> g_base{0};
 std::atomic<size_t> g_size{0};
 std::atomic<uintptr_t> g_local_player{0};
 std::atomic<bool> g_aim_on{false};
-std::atomic<int> g_aim_part{1}; // 1 = cabeça, 0 = peito
+std::atomic<int> g_aim_part{1};
 std::atomic<float> g_aim_fov{165.0f};
 std::atomic<bool> g_esp_on{false};
 std::atomic<bool> g_scanning{false};
+std::atomic<long long> g_attach_ms{0};
+std::atomic<long long> g_last_scan_ms{0};
 
 std::mutex g_players_mu;
 std::vector<FoundPlayer> g_players;
 
-std::atomic<int> g_pos_mode{0};     // 0 = não calibrado, 1 = Transform, 2 = Vector3 direto
+std::atomic<int> g_pos_mode{0};
 std::atomic<uint64_t> g_pos_off{0};
 
 std::mutex g_clients_mu;
@@ -68,6 +65,11 @@ std::set<int> g_clients;
 
 float g_backup_quat[4] = {};
 std::atomic<bool> g_has_backup{false};
+
+long long now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 std::string hexv(uintptr_t v) {
     char b[32];
@@ -184,7 +186,9 @@ bool find_module(int pid, const char* module, uintptr_t& base, size_t& size) {
 
 bool skip_region(const char* name) {
     if (!name || !*name) return false;
-    static const char* bad[] = {".so", ".dex", ".art", ".oat", ".vdex", ".jar", ".apk", "/data/app", "/system", "/vendor"};
+    static const char* bad[] = {".so", ".dex", ".art", ".oat", ".vdex", ".jar", ".apk",
+                                "/data/app", "/system", "/vendor",
+                                "[stack]", "[vdso]", "[vvar]", "[vsyscall]"};
     for (auto b : bad) if (strstr(name, b)) return true;
     return false;
 }
@@ -316,7 +320,7 @@ void calibrate_pos(uintptr_t lp) {
     }
 }
 
-    bool get_player_pos(uintptr_t player, float out[3]) {
+bool get_player_pos(uintptr_t player, float out[3]) {
     int mode = g_pos_mode.load();
     uint64_t off = g_pos_off.load();
     if (mode == 1) {
@@ -342,10 +346,11 @@ void scan_players() {
     FILE* f = fopen(p, "r");
     if (!f) return;
 
-    constexpr size_t kChunk = 256 * 1024;
+    constexpr size_t kChunk = 1024 * 1024;
     constexpr size_t kNeed = 0x800;
     std::vector<uint8_t> buf(kChunk + kNeed);
     uint64_t scanned = 0;
+    uint64_t next_pause = 64ULL * 1024 * 1024;
     constexpr uint64_t kCap = 2048ULL * 1024 * 1024;
 
     char line[512];
@@ -355,7 +360,7 @@ void scan_players() {
         if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &rs, &re, perms, name) < 3) continue;
         if (perms[0] != 'r' || perms[1] != 'w') continue;
         if (skip_region(name)) continue;
-        if (re - rs < kNeed) continue;
+        if (re - rs < 1024 * 1024) continue;
 
         for (uintptr_t a = rs; a + kNeed <= re; a += kChunk) {
             if (scanned >= kCap) break;
@@ -363,6 +368,11 @@ void scan_players() {
             if (n < kNeed) break;
             if (!read_mem(pid, a, buf.data(), n)) continue;
             scanned += n;
+
+            if (scanned >= next_pause) {
+                usleep(2000);
+                next_pause += 64ULL * 1024 * 1024;
+            }
 
             size_t limit = n - kNeed;
             for (size_t i = 0; i <= limit; i += 8) {
@@ -415,9 +425,13 @@ void scan_players() {
     g_local_player = local;
 }
 
-void trigger_scan() {
+void trigger_scan(bool force = false) {
+    if (g_pid.load() < 0) return;
+    long long now = now_ms();
+    if (!force && now - g_last_scan_ms.load() < 15000) return;
     bool expected = false;
     if (!g_scanning.compare_exchange_strong(expected, true)) return;
+    g_last_scan_ms = now;
     std::thread([] {
         scan_players();
         g_scanning = false;
@@ -456,8 +470,9 @@ std::string attach() {
     g_pid = pid;
     g_base = base;
     g_size = size;
-    trigger_scan();
-    return "OK pid=" + std::to_string(pid) + " scan=started";
+    g_attach_ms = now_ms();
+    g_last_scan_ms = 0;
+    return "OK pid=" + std::to_string(pid);
 }
 
 std::string aim_on() {
@@ -672,7 +687,8 @@ void auto_thread() {
                     g_pid = p;
                     g_base = base;
                     g_size = size;
-                    trigger_scan();
+                    g_attach_ms = now_ms();
+                    g_last_scan_ms = 0;
                 }
             }
             sleep(2);
@@ -693,19 +709,22 @@ void auto_thread() {
             continue;
         }
 
-        size_t cnt;
-        uintptr_t lp = g_local_player.load();
-        {
-            std::lock_guard<std::mutex> lk(g_players_mu);
-            cnt = g_players.size();
-        }
-        if ((cnt == 0 || lp == 0) && !g_scanning && ticks % 4 == 0) {
-            trigger_scan();
-        } else if (lp != 0 && ticks % 10 == 0) {
-            uintptr_t uma = 0;
-            if (!rd(lp + g_off.player_umadata, uma) || !plausible_ptr(uma)) {
-                g_local_player = 0;
+        long long now = now_ms();
+        if (now - g_attach_ms.load() > 8000) {
+            size_t cnt;
+            uintptr_t lp = g_local_player.load();
+            {
+                std::lock_guard<std::mutex> lk(g_players_mu);
+                cnt = g_players.size();
+            }
+            if ((cnt == 0 || lp == 0) && !g_scanning) {
                 trigger_scan();
+            } else if (lp != 0 && ticks % 10 == 0) {
+                uintptr_t uma = 0;
+                if (!rd(lp + g_off.player_umadata, uma) || !plausible_ptr(uma)) {
+                    g_local_player = 0;
+                    trigger_scan(true);
+                }
             }
         }
         ticks++;
